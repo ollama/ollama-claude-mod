@@ -248,6 +248,60 @@ for (const mode of ['full', 'subagent'] as const) {
   })
 }
 
+function forkRequest(f: ReturnType<typeof fixture>, model: string): FetchInput {
+  const request = f.request(model)
+  return { ...request, init: { ...request.init, headers: { ...request.init?.headers, 'x-claude-code-agent-type': 'general-purpose' } } }
+}
+
+for (const mode of ['full', 'subagent'] as const) {
+  test(`${mode}: a forked skill with no agent.spawn or agent id header routes its steps to Ollama`, async () => {
+    const f = fixture(mode, true)
+    const agentId = `${f.id}-forked-skill`
+    Object.assign(f.engine, { agent: { list: async () => [{ id: agentId, description: '/code-review  https://github.com/org/repo/pull/1' }] } })
+    for (const index of [0, 1]) {
+      await f.step(`${f.id}-fork`, 'claude-native', async model => {
+        expect(model).toBe('claude-native')
+        expect((await executionFetch(f.engine, forkRequest(f, model), f.transport)).deny).toBeUndefined()
+      }, agentId, index)
+    }
+    expect(f.sent.map(request => request.url)).toEqual(['http://127.0.0.1:11434/v1/messages', 'http://127.0.0.1:11434/v1/messages'])
+    expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['ollama-model', 'ollama-model'])
+    expect((await readActivity(f.engine)).subagents).toMatchObject([{ id: agentId, task: '/code-review https://github.com/org/repo/pull/1', running: true }])
+
+    await executionComplete(f.engine, { agentId, turnId: `${f.id}-fork`, answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' },
+      (async () => ({ text: 'done' })) as unknown as Parameters<Hook<'turn.complete'>>[2])
+    expect((await readActivity(f.engine)).subagents).toMatchObject([{ id: agentId, running: false, failed: false }])
+    await executionFetch(f.engine, forkRequest(f, 'claude-native'), f.transport)
+    expect(JSON.parse(String(f.sent[2]?.init?.body)).model).toBe('claude-native')
+    await resetActivity(f.engine, f.id)
+  })
+}
+
+test('a main request during a forked skill step keeps the main run', async () => {
+  const f = fixture('subagent')
+  const agentId = `${f.id}-forked-skill`
+  await f.step(`${f.id}-fork`, 'claude-native', async forkModel => {
+    await f.step(`${f.id}-main`, 'claude-native', async mainModel => {
+      await executionFetch(f.engine, f.request(mainModel), f.transport)
+      await executionFetch(f.engine, forkRequest(f, forkModel), f.transport)
+    })
+  }, agentId)
+  expect(f.sent.map(request => [request.url, JSON.parse(String(request.init?.body)).model])).toEqual([
+    ['https://api.anthropic.com/v1/messages', 'claude-native'],
+    ['http://127.0.0.1:11434/v1/messages', 'ollama-model'],
+  ])
+})
+
+test('two forked skills in flight leave their requests unrouted', async () => {
+  const f = fixture('full')
+  await f.step(`${f.id}-first`, 'claude-native', async () => {
+    await f.step(`${f.id}-second`, 'claude-native', async model => {
+      await executionFetch(f.engine, forkRequest(f, model), f.transport)
+    }, `${f.id}-second-fork`)
+  }, `${f.id}-first-fork`)
+  expect(f.sent.map(request => [request.url, JSON.parse(String(request.init?.body)).model])).toEqual([['https://api.anthropic.com/v1/messages', 'claude-native']])
+})
+
 test('resuming an active worker retains its captured settings until completion', async () => {
   const f = fixture('subagent')
   const agentId = `${f.id}-active`
