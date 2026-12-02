@@ -82,6 +82,48 @@ test('partial refresh adds new rows without deleting previously discovered model
   assert.equal((await f.read()).model, 'opus')
 })
 
+test('cloud context windows reach Claude at startup without replacing user values', async t => {
+  const initial = { model: 'opus', modelSettings: { 'mine:cloud': { autoCompactWindow: 200000 }, 'kimi:cloud': { effortLevel: 'high' } } }
+  const f = await fixture(t, initial)
+  const cloud = (name, contextLength) => ({ name, isCloud: true, isDecision: false, contextLength })
+  const models = [cloud('kimi:cloud', 1048576), cloud('gpt:cloud', 131072), cloud('small:cloud', 65536), cloud('mine:cloud', 1048576),
+    { name: 'local', isCloud: false, isDecision: false, contextLength: 262144 }]
+  await configure({ ...f, catalog: { models, complete: true } })
+  assert.deepEqual((await f.read()).modelSettings, {
+    'mine:cloud': { autoCompactWindow: 200000 },
+    'kimi:cloud': { effortLevel: 'high', autoCompactWindow: 1000000 },
+    'gpt:cloud': { autoCompactWindow: 131072 },
+  })
+  const installed = await fs.readFile(f.settingsPath, 'utf8')
+  await configure({ ...f, catalog: { models, complete: true } })
+  assert.equal(await fs.readFile(f.settingsPath, 'utf8'), installed)
+
+  const edited = await f.read()
+  edited.modelSettings['kimi:cloud'].autoCompactWindow = 500000
+  await fs.writeFile(f.settingsPath, JSON.stringify(edited))
+  const grown = models.map(model => model.name === 'gpt:cloud' ? { ...model, contextLength: 262144 } : model)
+  await configure({ ...f, catalog: { models: grown, complete: true } })
+  assert.equal((await f.read()).modelSettings['kimi:cloud'].autoCompactWindow, 500000)
+  assert.equal((await f.read()).modelSettings['gpt:cloud'].autoCompactWindow, 262144)
+
+  const withoutGpt = grown.filter(model => model.name !== 'gpt:cloud')
+  await configure({ ...f, catalog: { models: withoutGpt, complete: false } })
+  assert.equal((await f.read()).modelSettings['gpt:cloud'].autoCompactWindow, 262144)
+  await configure({ ...f, catalog: { models: withoutGpt, complete: true } })
+  assert.equal((await f.read()).modelSettings['gpt:cloud'], undefined)
+
+  await configure({ ...f, mode: 'remove' })
+  assert.deepEqual((await f.read()).modelSettings, { ...initial.modelSettings, 'kimi:cloud': { effortLevel: 'high', autoCompactWindow: 500000 } })
+})
+
+test('removal drops only the context windows the picker added', async t => {
+  const f = await fixture(t, { model: 'opus' })
+  await configure({ ...f, catalog: { models: [{ name: 'kimi:cloud', isCloud: true, isDecision: false, contextLength: 1048576 }], complete: true } })
+  assert.deepEqual((await f.read()).modelSettings, { 'kimi:cloud': { autoCompactWindow: 1000000 } })
+  await configure({ ...f, mode: 'remove' })
+  assert.deepEqual(await f.read(), { model: 'opus' })
+})
+
 test('the packaged stdin entrypoint uses the shared catalog and returns a retryable lock status', async t => {
   const f = await fixture(t, { model: 'opus' })
   const catalog = JSON.stringify({ models: [{ name: 'shared', isCloud: false, isDecision: false }], complete: true })

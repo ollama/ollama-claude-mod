@@ -6,10 +6,61 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import { CLOUD_CATALOG, canonicalModel, cloudModels, isChatModel, isCloudModel, modelRow, modelChoices, compareModels } from '../hooks/catalog.ts'
-import { connectionAddress } from '../hooks/route.ts'
+import { connectionAddress, parseShow } from '../hooks/route.ts'
 import { canRegisterPicker, uninstallPlugin } from './plugin-installation.mjs'
 
+const MIN_COMPACT_WINDOW = 100_000
+const MAX_COMPACT_WINDOW = 1_000_000
+
 function object(value) { return value !== null && typeof value === 'object' && !Array.isArray(value) }
+function compactWindow(model) {
+  const length = model.contextLength
+  return model.isCloud === true && Number.isSafeInteger(length) && length >= MIN_COMPACT_WINDOW ? Math.min(length, MAX_COMPACT_WINDOW) : undefined
+}
+function windowEntries(models) {
+  return new Map(models.flatMap(model => {
+    const window = compactWindow(model)
+    return window ? [[model.name, window]] : []
+  }))
+}
+function ownedWindows(value) {
+  if (value === undefined) return {}
+  if (!object(value) || Object.values(value).some(values => !Array.isArray(values) || values.some(item => !Number.isSafeInteger(item) || item <= 0))) {
+    throw new Error('Picker ownership record is malformed; left unchanged.')
+  }
+  return value
+}
+function syncWindows(settings, owned, desired, keep) {
+  if (settings.modelSettings !== undefined && !object(settings.modelSettings)) return owned
+  const entries = { ...settings.modelSettings }
+  const tracked = {}
+  const current = model => object(entries[model]) ? entries[model].autoCompactWindow : undefined
+  const write = (model, value) => {
+    const { autoCompactWindow, ...rest } = object(entries[model]) ? entries[model] : {}
+    if (value !== undefined) entries[model] = { ...rest, autoCompactWindow: value }
+    else if (Object.keys(rest).length) entries[model] = rest
+    else delete entries[model]
+  }
+  for (const [model, values] of Object.entries(owned)) {
+    const value = current(model)
+    if (!values.includes(value)) continue
+    const wanted = desired.get(model)
+    if (wanted === undefined && keep(model)) {
+      tracked[model] = [value]
+      continue
+    }
+    write(model, wanted)
+    if (wanted !== undefined) tracked[model] = [...new Set([value, wanted])]
+  }
+  for (const [model, wanted] of desired) {
+    if (tracked[model] || entries[model] !== undefined && (!object(entries[model]) || current(model) !== undefined)) continue
+    write(model, wanted)
+    tracked[model] = [wanted]
+  }
+  if (Object.keys(entries).length) settings.modelSettings = entries
+  else if (settings.modelSettings !== undefined && Object.keys(settings.modelSettings).length) delete settings.modelSettings
+  return tracked
+}
 function parse(text, label) {
   let value
   try { value = JSON.parse(text) } catch { throw new Error(`${label} is not valid JSON; left unchanged.`) }
@@ -41,7 +92,8 @@ function catalogRows(value) {
   if (!Array.isArray(models) || typeof complete !== 'boolean' || models.some(model => !object(model) || typeof model.name !== 'string' || !model.name.trim() || typeof model.isDecision !== 'boolean')) {
     throw new Error('Catalog must contain model names, isDecision fields and a completeness flag.')
   }
-  return { rows: models.filter(model => !model.isDecision).map(modelRow), complete }
+  const chat = models.filter(model => !model.isDecision)
+  return { rows: chat.map(modelRow), complete, windows: windowEntries(chat) }
 }
 async function discover(url, catalogFile) {
   if (catalogFile) return catalogRows(JSON.parse(await fs.readFile(catalogFile, 'utf8')))
@@ -58,6 +110,7 @@ async function discover(url, catalogFile) {
   const cloud = catalog ? await catalog : cloudModels(JSON.stringify(tags))
   let complete = cloud !== undefined
   const result = (cloud ?? []).map(modelRow)
+  const windows = windowEntries(cloud ?? [])
   const named = base === 'https://ollama.com' ? [] : tags.models.filter(item => object(item) && typeof item.name === 'string' && item.name.trim())
   for (let index = 0; index < named.length; index += 4) {
     const batch = await Promise.all(named.slice(index, index + 4).map(async item => {
@@ -65,12 +118,15 @@ async function discover(url, catalogFile) {
         const shown = await request('/api/show', { model: item.name })
         if (!Array.isArray(shown.capabilities)) throw new Error('Invalid model capabilities')
         if (!isChatModel(shown.capabilities)) return undefined
-        return modelRow({ name: item.name, isCloud: isCloudModel(item.name, shown.remote_host) })
+        const isCloud = isCloudModel(item.name, shown.remote_host)
+        const window = compactWindow({ isCloud, contextLength: parseShow(JSON.stringify(shown)).contextLength })
+        if (window) windows.set(item.name, window)
+        return modelRow({ name: item.name, isCloud })
       } catch { complete = false; return undefined }
     }))
     result.push(...batch.filter(Boolean))
   }
-  return { rows: [...new Map(result.map(item => [item.model, item])).values()], complete }
+  return { rows: [...new Map(result.map(item => [item.model, item])).values()], complete, windows }
 }
 
 export async function configure({ mode = 'install', settingsPath, url = process.env.OLLAMA_HOST || 'http://localhost:11434', catalogFile, catalog, nativeModel, scope = 'user' }) {
@@ -80,7 +136,7 @@ export async function configure({ mode = 'install', settingsPath, url = process.
   if (!path.isAbsolute(file)) throw new Error('--settings must be an absolute file path.')
   const sidecar = `${file}.ollama-model-picker.json`
   // Discover before opening any output: connection failure changes no settings.
-  const { rows: discovered, complete } = mode === 'install' || mode === 'startup'
+  const { rows: discovered, complete, windows: discoveredWindows = new Map() } = mode === 'install' || mode === 'startup'
     ? catalog !== undefined ? catalogRows(catalog) : await discover(url, catalogFile)
     : { rows: [], complete: true }
   await fs.mkdir(path.dirname(file), { recursive: true })
@@ -96,6 +152,7 @@ export async function configure({ mode = 'install', settingsPath, url = process.
     let current = picker(settings)
     const saved = prior.text === undefined ? { version: 1, createdPicker: current === undefined, rows: [] } : parse(prior.text, 'Picker ownership record')
     if (saved.version !== 1 || typeof saved.createdPicker !== 'boolean' || !Array.isArray(saved.rows) || saved.rows.some(item => !object(item) || typeof item.model !== 'string' || typeof item.label !== 'string' || typeof item.description !== 'string')) throw new Error('Picker ownership record is malformed; left unchanged.')
+    let windows = ownedWindows(saved.windows)
     if (mode === 'uninstall') {
       if (await uninstallPlugin(configDir, scope)) return { settingsPath: file, mode, retained: true, count: 0 }
       // Claude just updated enabledPlugins and pluginConfigs. Apply picker
@@ -136,6 +193,9 @@ export async function configure({ mode = 'install', settingsPath, url = process.
         if (owned.some(row => isDeepStrictEqual(row, options[index]))) options[index] = ordered[next++]
       }
       if (current || options.length) settings.modelPicker = { ...current, options }
+      const catalogNames = new Set(discovered.map(item => item.model))
+      const desired = new Map([...discoveredWindows].filter(([model]) => names.has(model)))
+      windows = syncWindows(settings, windows, desired, model => !complete || catalogNames.has(model))
     } else if (mode === 'remove' || mode === 'uninstall') {
       const remaining = [...options]
       for (const own of owned) {
@@ -148,6 +208,7 @@ export async function configure({ mode = 'install', settingsPath, url = process.
         if (saved.createdPicker && remaining.length === 0 && Object.keys(current).every(key => key === 'options')) delete settings.modelPicker
         else settings.modelPicker = { ...current, options: remaining }
       }
+      windows = syncWindows(settings, windows, new Map(), () => false)
       owned = []
     } else if (typeof settings.model === 'string' && discovered.some(row => canonicalModel(row.model) === canonicalModel(settings.model)) &&
         !discovered.some(row => canonicalModel(row.model) === canonicalModel(nativeModel))) {
@@ -161,11 +222,12 @@ export async function configure({ mode = 'install', settingsPath, url = process.
     // rename fails, a retry or remove can still recognize them. A later run
     // drops records for rows no longer present.
     const tracked = mode === 'install' ? [...new Map([...previouslyPresent, ...owned].map(item => [JSON.stringify(item), item])).values()] : owned
-    const nextRecord = JSON.stringify({ version: 1, createdPicker: saved.createdPicker, rows: tracked }, null, 2) + '\n'
+    const ownsWindows = Object.keys(windows).length > 0
+    const nextRecord = JSON.stringify({ version: 1, createdPicker: saved.createdPicker, rows: tracked, ...(ownsWindows ? { windows } : {}) }, null, 2) + '\n'
     const changes = []
     // Record addition intent before exposing new rows. A failed settings rename
     // is safe to retry; it cannot leave new rows with no ownership record.
-    if (mode === 'install' && (owned.length > 0 || prior.text !== undefined) && nextRecord !== prior.text) changes.push([sidecar, nextRecord, prior])
+    if (mode === 'install' && (owned.length > 0 || ownsWindows || prior.text !== undefined) && nextRecord !== prior.text) changes.push([sidecar, nextRecord, prior])
     if (!isDeepStrictEqual(settings, original.text === undefined ? {} : JSON.parse(original.text))) changes.push([file, nextSettings, original])
     for (const [target, text, snapshot] of changes) {
       const temp = `${target}.${randomUUID()}.tmp`
