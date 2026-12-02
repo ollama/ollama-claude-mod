@@ -33,6 +33,7 @@ type Run = {
   actualModel?: string
   activityFailed?: boolean
   activityEffort?: Thinking
+  forked?: boolean
 }
 const turns = new Map<string, Run>()
 const agents = new Map<string, Run>()
@@ -199,6 +200,21 @@ export async function executionSpawn($: Parameters<Hook<'agent.spawn'>>[0], e: P
   return started
 }
 
+async function adoptWorker($: EngineInterface, agentId: string, stepModel: string): Promise<Run> {
+  const run = await snapshot($, stepModel, true)
+  run.forked = true
+  const existing = agents.get(agentId)
+  if (existing) {
+    await releaseWindow($, run).catch(() => undefined)
+    return existing
+  }
+  agents.set(agentId, run)
+  const listed = await Promise.resolve().then(() => $.agent.list()).catch(() => [])
+  const task = listed.find(agent => agent.id === agentId)?.description ?? ''
+  await startAgentActivity($, run.sessionId, { id: agentId, model: run.model || '', confirmed: false, task: task.replace(/\s+/g, ' ').trim().slice(0, 160), tokens: 0, running: true })
+  return run
+}
+
 export const recordWorkerResponse: Hook<'session.append'> = async (_, e, next) => {
   const run = e.agentId ? agents.get(e.agentId) : undefined
   if (!run?.accepted || !run.workerReply || e.message.role !== 'assistant') return next(e)
@@ -235,6 +251,7 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
     run = await snapshot($, e.model, false)
     if (run) turns.set(e.turnId, run)
   }
+  if (!run && e.agentId) run = await adoptWorker($, e.agentId, e.model)
   if (!run) return yield* next(e)
   // A fallback can change the host's model between steps of the same turn.
   run.stepModel = e.model
@@ -328,6 +345,11 @@ function header(headers: Record<string, string> | undefined, name: string): stri
   return Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1] ?? ''
 }
 
+function forkedLoop(): string {
+  const loops = [...inFlight].filter(([loop, run]) => loop !== MAIN && run.forked).map(([loop]) => loop)
+  return loops.length === 1 ? loops[0]! : ''
+}
+
 function matchesStepModel(model: string | undefined, step: string): boolean {
   if (!model) return false
   // The engine can resolve its default and strip the context suffix on the wire.
@@ -338,8 +360,8 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   // Only inspect the engine's messages requests. Conversation and auxiliary
   // markers below decide which of those belong to this run.
   if (next.origin.plugin !== 'engine' || !/\/v1\/messages(?:\?|$)/.test(e.url) || typeof e.init?.body !== 'string') return next(e)
-  const loop = header(e.init.headers, 'x-claude-code-agent-id') || MAIN
-  const run = inFlight.get(loop)
+  const loop = header(e.init.headers, 'x-claude-code-agent-id') || (header(e.init.headers, 'x-claude-code-agent-type') ? forkedLoop() : MAIN)
+  const run = loop ? inFlight.get(loop) : undefined
   let body: Body
   try { body = JSON.parse(e.init.body) }
   catch { return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e) }
