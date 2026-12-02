@@ -28,7 +28,7 @@ The mod applies your Ollama model and effort when it sends a request to Ollama. 
 | **Subagents** | Claude | Selected Ollama model |
 | **Off** | Claude | Claude |
 
-New chats inherit your last saved model, mode, and effort. Resuming an existing chat restores its own setup. The model picker includes local models and available Ollama cloud models. Type to search.
+New chats inherit your last saved model, mode, and effort. Resuming an existing chat restores its own setup. The model picker includes local models and available Ollama cloud models. Type to search. For cloud models, the mod also saves each model's context window under `modelSettings` in Claude's settings, so a session that starts on an Ollama model uses the right window from its first turn.
 
 The settings panel shows the Ollama model and its supported effort options. The mode selector stays in the status bar while settings are open. Select the X to close the panel. Select the subagent count to expand or collapse worker activity. Workers show **Starting…** until their first response confirms the model. Errors remain visible when settings are closed.
 
