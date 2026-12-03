@@ -5,7 +5,7 @@ import { getConnection, saveConnection } from './ollama'
 import { loadModels, syncNativePicker } from './discovery'
 import { copyChatPreferences, getPreferences, notice, preferenceOwner, readView, rememberClear, updateView } from './runtime'
 import { modeLabels, renderUI } from './ui'
-import { executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from './execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from './execution'
 import { isCurrentMainSwitch, modelSwitched, refreshModelCatalog } from './models'
 import { refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { composeRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
@@ -271,6 +271,10 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     return executionComplete($, e, next)
+  })
+  on('session.compact', async ($, e, next) => {
+    if (await isLaunched($)) return next(e)
+    return executionCompact($, e, next)
   })
   on('http.fetch', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
