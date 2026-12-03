@@ -70,6 +70,12 @@ function chatPreferences({ full, subagent, ...saved }: StoredPreferences): Saved
   return { ...saved, model: saved.model || lastChoice?.trim() || full?.trim() || subagent?.trim() || null }
 }
 
+type SharedRecord = { version: 1; value: Omit<SavedPreferences, 'model'> & { full: string; subagent: string } }
+
+function sharedRecord({ model, ...fields }: SavedPreferences): SharedRecord {
+  return { version: 1, value: { ...fields, full: model ?? '', subagent: model ?? '' } }
+}
+
 function envelope(value: unknown, allowV2 = false): { version: 1 | 2; value: unknown } {
   if (!object(value) || (value.version !== 1 && !(allowV2 && value.version === 2)) ||
       Object.keys(value).some(field => field !== 'version' && field !== 'value') || !('value' in value)) {
@@ -110,7 +116,9 @@ async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
   try {
     const saved = await $.store.get(DEFAULTS_KEY)
     if (saved === undefined) return { ...initial }
-    return chatPreferences(preferenceRecord(saved).value)
+    const record = preferenceRecord(saved)
+    if (record.version === 2) await $.store.set(DEFAULTS_KEY, sharedRecord(record.value)).catch(() => undefined)
+    return chatPreferences(record.value)
   } catch {
     throw new Error('Could not read saved defaults for new chats. The saved values were left unchanged.')
   }
@@ -175,7 +183,7 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
     catch { throw new Error('Chat changes were saved, but could not be read back. Defaults are unchanged. Reload this chat and try again.') }
     if (!result) throw new Error('Chat changes were saved, but the chat record is now missing. Defaults are unchanged. Reload this chat and try again.')
     try {
-      await $.store.set(DEFAULTS_KEY, { version: 2, value: result })
+      await $.store.set(DEFAULTS_KEY, sharedRecord(result))
     } catch {
       throw new Error('Saved this chat, but could not update defaults for new chats. Previous defaults are unchanged; try saving again.')
     }

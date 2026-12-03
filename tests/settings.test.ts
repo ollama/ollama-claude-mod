@@ -354,3 +354,42 @@ test('disabled chats retain their saved model and new chats inherit Off', async 
   expect(await loadPreferences(store.engine, 'old')).toEqual(converted)
   expect(await loadPreferences(store.engine, 'new')).toEqual(converted)
 })
+
+test('new-chat defaults are saved in the form sessions running an earlier release can read', async () => {
+  const store = storage()
+  const $ = store.engine
+  const kimi = 'kimi-k3.1-pro:cloud'
+  await savePreferences($, 'one', { enabled: true, mode: 'full', fullEffort: 'max' })
+  expect(store.values.get('preference-defaults-v1')).toEqual({ version: 1, value: { enabled: true, mode: 'full', full: '', subagent: '', fullEffort: 'max' } })
+  await savePreference($, 'one', 'model', kimi)
+  expect(store.values.get('preference-defaults-v1')).toEqual({ version: 1, value: { enabled: true, mode: 'full', full: kimi, subagent: kimi, fullEffort: 'max' } })
+  const chosen = { enabled: true, mode: 'full', model: kimi, fullEffort: 'max' }
+  expect(await loadPreferences($, 'one')).toEqual(chosen)
+  expect(await loadPreferences($, 'next')).toEqual(chosen)
+  expect((await savePreference($, 'next', 'mode', 'subagent')).model).toBe(kimi)
+})
+
+test('a defaults record saved by the previous release is rewritten in that form when it is read', async () => {
+  const store = storage()
+  const $ = store.engine
+  const deepseek = 'deepseek-v4.1-flash:cloud'
+  store.values.set('preference-defaults-v1', { version: 2, value: { enabled: true, mode: 'subagent', model: deepseek, subagentEffort: 'low' } })
+  expect(await loadPreferences($, 'fresh')).toEqual({ enabled: true, mode: 'subagent', model: deepseek, subagentEffort: 'low' })
+  expect(store.values.get('preference-defaults-v1')).toEqual({ version: 1, value: { enabled: true, mode: 'subagent', full: deepseek, subagent: deepseek, subagentEffort: 'low' } })
+  store.values.set('preference-defaults-v1', { version: 2, value: { enabled: false, mode: 'full', model: null } })
+  expect(await loadPreferences($, 'follows-mode')).toEqual({ enabled: false, mode: 'full', model: 'kimi-k3.1-pro:cloud' })
+  expect(store.values.get('preference-defaults-v1')).toEqual({ version: 1, value: { enabled: false, mode: 'full', full: '', subagent: '' } })
+})
+
+test('defaults left by the previous release are still read when they cannot be rewritten', async () => {
+  const store = storage()
+  const $ = store.engine
+  const earlier = { version: 2, value: { enabled: true, mode: 'full', model: 'deepseek-v4.1-flash:cloud' } }
+  store.values.set('preference-defaults-v1', earlier)
+  store.fail('preference-defaults-v1')
+  expect((await loadPreferences($, 'fresh')).model).toBe('deepseek-v4.1-flash:cloud')
+  expect(store.values.get('preference-defaults-v1')).toEqual(earlier)
+  store.fail('')
+  expect((await loadPreferences($, 'next')).model).toBe('deepseek-v4.1-flash:cloud')
+  expect(store.values.get('preference-defaults-v1')).toEqual({ version: 1, value: { enabled: true, mode: 'full', full: 'deepseek-v4.1-flash:cloud', subagent: 'deepseek-v4.1-flash:cloud' } })
+})
