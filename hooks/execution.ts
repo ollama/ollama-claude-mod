@@ -38,9 +38,11 @@ type Run = {
 const turns = new Map<string, Run>()
 const agents = new Map<string, Run>()
 const inFlight = new Map<string, Run>()
+const compactions = new Map<string, Run>()
 const history = new Map<string, HistoryEntry>()
 const noticeRevisions = new Map<string, number>()
 const MAIN = 'main'
+const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active inference step.'
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
 
@@ -301,6 +303,26 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   }
 }
 
+export async function executionCompact($: Parameters<Hook<'session.compact'>>[0], e: Parameters<Hook<'session.compact'>>[1], next: Parameters<Hook<'session.compact'>>[2]) {
+  const loop = e.agentId ?? MAIN
+  if (compactions.has(loop)) return next(e)
+  const worker = e.agentId ? agents.get(e.agentId) : undefined
+  if (e.agentId && !worker) return next(e)
+  const run: Run = worker
+    ? { sessionId: worker.sessionId, connection: worker.connection, model: worker.model, effort: worker.effort, stepModel: worker.stepModel,
+        failed: false, accepted: false, worker: true, workflow: worker.workflow }
+    : await snapshot($, await $.session.model(), false)
+  compactions.set(loop, run)
+  try {
+    const result = await next(e)
+    if (run.accepted && 'usage' in result && result.usage) await recordOllamaUsage($, run.sessionId, { ...result.usage, model: run.model }).catch(() => undefined)
+    return result
+  } finally {
+    if (compactions.get(loop) === run) compactions.delete(loop)
+    if (!worker) await releaseWindow($, run).catch(() => undefined)
+  }
+}
+
 export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0], e: Parameters<Hook<'turn.complete'>>[1], next: Parameters<Hook<'turn.complete'>>[2]) {
   let completed = false
   const run = e.agentId ? agents.get(e.agentId) : turns.get(e.turnId)
@@ -345,6 +367,15 @@ function header(headers: Record<string, string> | undefined, name: string): stri
   return Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1] ?? ''
 }
 
+function hasHeader(headers: Record<string, string> | undefined, name: string): boolean {
+  return Object.keys(headers ?? {}).some(key => key.toLowerCase() === name)
+}
+
+function compactionLoop(agentId: string): string {
+  if (agentId) return agentId
+  return compactions.size === 1 ? [...compactions.keys()][0]! : MAIN
+}
+
 function forkedLoop(): string {
   const loops = [...inFlight].filter(([loop, run]) => loop !== MAIN && run.forked).map(([loop]) => loop)
   return loops.length === 1 ? loops[0]! : ''
@@ -360,8 +391,10 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   // Only inspect the engine's messages requests. Conversation and auxiliary
   // markers below decide which of those belong to this run.
   if (next.origin.plugin !== 'engine' || !/\/v1\/messages(?:\?|$)/.test(e.url) || typeof e.init?.body !== 'string') return next(e)
-  const loop = header(e.init.headers, 'x-claude-code-agent-id') || (header(e.init.headers, 'x-claude-code-agent-type') ? forkedLoop() : MAIN)
-  const run = loop ? inFlight.get(loop) : undefined
+  const compacting = hasHeader(e.init.headers, 'x-claude-code-compaction')
+  const loop = compacting ? compactionLoop(header(e.init.headers, 'x-claude-code-agent-id'))
+    : header(e.init.headers, 'x-claude-code-agent-id') || (header(e.init.headers, 'x-claude-code-agent-type') ? forkedLoop() : MAIN)
+  const run = compacting ? compactions.get(loop) : loop ? inFlight.get(loop) : undefined
   let body: Body
   try { body = JSON.parse(e.init.body) }
   catch { return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e) }
@@ -378,6 +411,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
     }
   }
   if (changed) e = { ...e, init: { ...e.init, body: JSON.stringify(body) } }
+  if (compacting) return compactionFetch($, run, e, next, body)
   const beta = header(e.init?.headers, 'anthropic-beta')
   const requestClass = header(e.init?.headers, 'x-claude-code-request-class')
   const firstPartyClass = header(e.init?.headers, 'x-claude-1p-request-class')
@@ -398,7 +432,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   if (!run) {
     if (knownConversation && !auxiliary && body.model && await isOllamaModel($, body.model)) {
       // With no step to own this request, do not report a failure against the chat.
-      const reason = 'Claude Code requested an Ollama model outside an active inference step.'
+      const reason = OUTSIDE_STEP
       try { $.ui.log(reason, { to: 'debug' }) } catch { /* The request still has to be denied. */ }
       return { deny: reason }
     }
@@ -478,11 +512,38 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
       return fail($, run, 'history', 'The conversation history could not be read.')
     }
   }
+  return sendToOllama($, run, run.connection, whole, next, () => {
+    if (run.worker) run.workerReply = []
+    remember($, run, loop, whole)
+  })
+}
+
+async function compactionFetch($: Parameters<Hook<'http.fetch'>>[0], run: Run | undefined, e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2], body: Body) {
+  if (!run?.model) {
+    if (body.model && await isOllamaModel($, body.model)) {
+      const reason = run
+        ? 'Ollama routing is off for this conversation, so Claude Code cannot compact it with an Ollama model. Turn on Ollama with /ollama full, or choose a Claude model with /model.'
+        : OUTSIDE_STEP
+      try { $.ui.log(reason, { to: 'debug' }) } catch { /* The request still has to be denied. */ }
+      return { deny: reason }
+    }
+    const cleaned = withoutUnsignedThinking(body)
+    return next(cleaned ? { ...e, init: { ...e.init, body: cleaned } } : e)
+  }
+  if (next.signal.aborted) return { deny: 'Request cancelled.' }
+  if (!run.connection) return fail($, run, 'connection', INVALID_CONNECTION)
+  if (body.thread !== undefined && body.thread.type !== 'create') {
+    return fail($, run, 'history', 'This compaction request continues a conversation thread, which is not supported.')
+  }
+  return sendToOllama($, run, run.connection, { ...body, thread: undefined }, next, () => {})
+}
+
+async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, connection: Connection, whole: Body, next: Parameters<Hook<'http.fetch'>>[2], accepted: () => void) {
   if (whole.tools?.some(tool => tool.allowed_domains?.length || tool.blocked_domains?.length)) {
     return fail($, run, 'request', 'Web search domain restrictions are not supported by this route.')
   }
   let request: Awaited<ReturnType<typeof prepareRequest>>
-  try { request = await prepareRequest($, whole, run.model, run.effort, run.connection) }
+  try { request = await prepareRequest($, whole, run.model, run.effort, connection) }
   catch (error) {
     if (next.signal.aborted) return { deny: 'Request cancelled.' }
     if (error instanceof OllamaConnectionError) return fail($, run, 'connection', error.message)
@@ -496,21 +557,20 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   }
   catch (error) {
     if (next.signal.aborted) throw error
-    return fail($, run, 'connection', new OllamaConnectionError(run.connection.base).message)
+    return fail($, run, 'connection', new OllamaConnectionError(connection.base).message)
   }
   // Once headers were accepted, the native engine owns the stream. Do not catch
   // subsequent read failures or replay any output/tool effects.
   if (response.value?.ok) {
     run.accepted = true
-    if (run.worker) run.workerReply = []
-    if (run.previousConnectionIssue && run.previousConnectionIssue === new OllamaConnectionError(run.connection.base).message) {
-      const base = run.connection.base
+    accepted()
+    if (run.previousConnectionIssue && run.previousConnectionIssue === new OllamaConnectionError(connection.base).message) {
+      const base = connection.base
       invalidateStaleConnection(base, true)
       await updateView($, state => state.owner === run.sessionId && state.endpoint === base && state.connectionIssue === run.previousConnectionIssue
         ? { ...state, connected: true, connectionIssue: undefined } : state).catch(() => undefined)
       run.previousConnectionIssue = undefined
     }
-    remember($, run, loop, whole)
     return response
   }
   if (next.signal.aborted) return response

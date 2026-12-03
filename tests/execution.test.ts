@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook, TurnUsage } from 'claude-code'
 import { savePreference, type Preferences } from '../hooks/settings'
-import { executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from '../hooks/execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
 import { readActivity, resetActivity } from '../hooks/activity'
 
@@ -14,13 +14,14 @@ let sequence = 0
 function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   const id = `execution-${++sequence}`
   let sessionId = id
+  let sessionModel = 'claude-native'
   const preferences: Preferences = { enabled: true, mode, model: 'ollama-model' }
   const stored = new Map<string, unknown>([[`preferences:${id}`, { version: 1, value: preferences }]])
   const states = new Map<string, { value: unknown; version: number }>()
   const logs: { text: string; to: string }[] = []
   const engine = {
     ui: { log: (text: string, options?: { to?: string }) => logs.push({ text, to: options?.to ?? 'transcript' }) },
-    session: { id: async () => sessionId, messages: async () => [{ role: 'user', content: 'hello' }, { role: 'assistant', content: [{ type: 'text', text: 'previous reply' }] }] },
+    session: { id: async () => sessionId, model: async () => sessionModel, messages: async () => [{ role: 'user', content: 'hello' }, { role: 'assistant', content: [{ type: 'text', text: 'previous reply' }] }] },
     store: { get: async (key: string) => stored.get(key), set: async (key: string, value: unknown) => { stored.set(key, value) }, keys: async () => [...stored.keys()], delete: async (key: string) => { stored.delete(key) } },
     env: { get: async () => undefined },
     settings: { read: async () => ({}) },
@@ -53,7 +54,7 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     const stream = executionStep(engine, { turnId, index, model: nativeModel, messageCount: 1, ...(agentId ? { agentId } : {}) }, downstream as unknown as Parameters<Hook<'turn.step'>>[2])
     for await (const _chunk of stream) { /* drain */ }
   }
-  return { id, engine, preferences, stored, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value } }
+  return { id, engine, preferences, stored, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
 }
 
 test('Ollama totals combine completed main and subagent requests, include cached input, and exclude native fallback', async () => {
@@ -924,6 +925,89 @@ test('an untracked Ollama request is denied without reporting a failed chat turn
   expect(result.deny).toBeDefined()
   expect(f.sent.length).toBe(0)
   expect(f.logs.filter(log => log.to === 'transcript')).toEqual([])
+})
+
+type CompactInput = Parameters<Hook<'session.compact'>>[1]
+type CompactNext = Parameters<Hook<'session.compact'>>[2]
+const compactionUsage = { input_tokens: 70, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 7 }
+function compactionRequest(input: FetchInput): FetchInput {
+  return { ...input, init: { ...input.init, headers: { ...input.init?.headers, 'x-claude-code-compaction': 'true' } } }
+}
+async function compact(f: ReturnType<typeof fixture>, input: Omit<CompactInput, 'messages'>, send: () => Promise<Awaited<ReturnType<FetchNext>>>) {
+  let fetched: Awaited<ReturnType<FetchNext>> | undefined
+  const next = (async () => {
+    fetched = await send()
+    return fetched.deny === undefined ? { messages: [], usage: compactionUsage } : { skip: fetched.deny }
+  }) as unknown as CompactNext
+  const result = await executionCompact(f.engine, { ...input, messages: [] }, next)
+  return { result, fetched }
+}
+
+for (const trigger of ['manual', 'auto'] as const) {
+  test(`${trigger} compaction between turns sends the summary request to Ollama`, async () => {
+    const f = fixture('full', true)
+    await resetActivity(f.engine, f.id)
+    f.setSessionModel('ollama-model')
+    const { result, fetched } = await compact(f, { trigger }, () => executionFetch(f.engine, compactionRequest(f.request('ollama-model')), f.transport))
+    expect(fetched?.deny).toBeUndefined()
+    expect(result.skip).toBeUndefined()
+    expect(f.sent).toHaveLength(1)
+    expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
+    expect(JSON.parse(String(f.sent[0]?.init?.body)).model).toBe('ollama-model')
+    expect((await readActivity(f.engine)).ollama).toEqual({ requests: 1, inputTokens: 70, outputTokens: 7 })
+    expect((await executionFetch(f.engine, f.request('ollama-model'), f.transport)).deny).toBeDefined()
+    expect(f.sent).toHaveLength(1)
+  })
+}
+
+test('Full compacts a chat on a Claude model with Ollama while Subagents keeps it native', async () => {
+  const full = fixture('full')
+  await compact(full, { trigger: 'manual' }, () => executionFetch(full.engine, compactionRequest(full.request('claude-native')), full.transport))
+  expect(full.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
+  expect(JSON.parse(String(full.sent[0]?.init?.body)).model).toBe('ollama-model')
+
+  const subagent = fixture('subagent')
+  await compact(subagent, { trigger: 'auto' }, () => executionFetch(subagent.engine, compactionRequest(subagent.request('claude-native')), subagent.transport))
+  expect(subagent.sent[0]?.url).toBe('https://api.anthropic.com/v1/messages')
+  expect(JSON.parse(String(subagent.sent[0]?.init?.body)).model).toBe('claude-native')
+})
+
+test('compaction of an Ollama-named chat with routing off is denied before either provider receives it', async () => {
+  const f = fixture('full', true)
+  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
+  f.setSessionModel('ollama-model')
+  const { result, fetched } = await compact(f, { trigger: 'manual' }, () => executionFetch(f.engine, compactionRequest(f.request('ollama-model')), f.transport))
+  expect(fetched?.deny).toContain('Ollama routing is off')
+  expect(result.skip).toBeDefined()
+  expect(f.sent).toHaveLength(0)
+
+  const unannounced = await executionFetch(f.engine, compactionRequest(f.request('ollama-model')), f.transport)
+  expect(unannounced.deny).toContain('outside an active inference step')
+  expect(f.sent).toHaveLength(0)
+})
+
+test('compaction inside a routed step leaves the step free to send its own request', async () => {
+  const f = fixture('full')
+  await f.step(f.id, 'claude-native', async model => {
+    const { fetched } = await compact(f, { trigger: 'auto' }, () => executionFetch(f.engine, compactionRequest(f.request(model)), f.transport))
+    expect(fetched?.deny).toBeUndefined()
+    expect((await executionFetch(f.engine, f.request(model), f.transport)).deny).toBeUndefined()
+  })
+  expect(f.sent.map(input => JSON.parse(String(input.init?.body)).model)).toEqual(['ollama-model', 'ollama-model'])
+})
+
+test('a routed subagent compacts its own transcript on its captured model', async () => {
+  const f = fixture('subagent')
+  const agentId = `${f.id}-worker`
+  await executionSpawn(f.engine, { parentModel: 'claude-native', prompt: 'Work', description: 'Work', subagentType: 'Explore' } as Parameters<Hook<'agent.spawn'>>[1],
+    (async () => ({ agentId, model: 'claude-native' })) as unknown as Parameters<Hook<'agent.spawn'>>[2])
+  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, model: 'other-model' } })
+  await compact(f, { trigger: 'auto', agentId }, () => executionFetch(f.engine, compactionRequest(f.request('claude-native', agentId)), f.transport))
+  expect(f.sent[0]?.url).toBe('http://127.0.0.1:11434/v1/messages')
+  expect(JSON.parse(String(f.sent[0]?.init?.body)).model).toBe('ollama-model')
+
+  await compact(f, { trigger: 'auto', agentId: `${f.id}-native` }, () => executionFetch(f.engine, compactionRequest(f.request('claude-native', `${f.id}-native`)), f.transport))
+  expect(f.sent[1]?.url).toBe('https://api.anthropic.com/v1/messages')
 })
 
 test('Off leaves a native auxiliary request alone even with an older model saved', async () => {
