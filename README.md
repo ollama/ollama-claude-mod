@@ -54,9 +54,9 @@ Ask Claude to use subagents normally. The plugin applies your selection to nativ
 
 ## Approve Ollama in managed settings
 
-When Claude Code's organization guard (`cc-plugin-sec-default`) is active, the Ollama plugin must be organization-managed to route model requests. [Claude Code plugin API](https://github.com/anthropics/claude-code/blob/v2.1.334/mods/types/claude-code.d.ts#L4802-L4814)
+When Claude Code's organization guard (`cc-plugin-sec-default`) is active, the Ollama plugin must be organization-managed to route model requests.
 
-Ask an administrator to merge both entries below into Claude Code's managed settings. They declare the official Ollama marketplace and enable `ollama@ollama`. Claude Code verifies that the installed plugin comes from the declared marketplace. [Managed plugin requirements](https://github.com/anthropics/claude-code/blob/v2.1.334/mods/types/claude-code.d.ts#L19684-L19714)
+Ask an administrator to merge both entries below into Claude Code's managed settings. They declare the official Ollama marketplace and enable `ollama@ollama`. Claude Code verifies that the installed plugin comes from the declared marketplace.
 
 ```json
 {
