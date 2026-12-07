@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook, TurnUsage } from 'claude-code'
 import { savePreference, type Preferences } from '../hooks/settings'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from '../hooks/execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse, routingHeldOff } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
 import { readActivity, resetActivity } from '../hooks/activity'
 
@@ -80,6 +80,31 @@ test('Ollama totals combine completed main and subagent requests, include cached
   expect((await readActivity(f.engine)).ollama).toEqual({ requests: 3, inputTokens: 245, outputTokens: 27 })
   await resetActivity(f.engine, f.id)
   expect((await readActivity(f.engine)).ollama).toBeUndefined()
+})
+
+test('a routed step whose request never reaches the mod is held off until an engine request arrives', async () => {
+  const f = fixture('full')
+  // Any engine request this module hears shows routing is not held off.
+  await executionFetch(f.engine, { url: 'https://api.anthropic.com/v1/models', init: { method: 'GET' } }, f.transport)
+  expect(routingHeldOff()).toBe(false)
+
+  // Subagents keeps the main loop on Claude, so an unseen main request is expected.
+  f.preferences.mode = 'subagent'
+  await f.step(`${f.id}-native`, 'claude-native', async () => {})
+  expect(routingHeldOff()).toBe(false)
+
+  // Claude Code's organization guard keeps engine requests from unmanaged mods:
+  // the step completes on Claude and this module never sees its request.
+  f.preferences.mode = 'full'
+  await f.step(`${f.id}-held`, 'claude-native', async () => {})
+  expect(routingHeldOff()).toBe(true)
+  expect(f.sent).toHaveLength(1)
+  expect(f.logs.filter(log => log.to === 'debug' && log.text.startsWith('Ollama routing held off'))).toHaveLength(1)
+  expect(f.logs.filter(log => log.to === 'transcript')).toEqual([])
+
+  await f.step(`${f.id}-routed`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  expect(routingHeldOff()).toBe(false)
+  expect(f.sent.at(-1)?.url).toBe('http://127.0.0.1:11434/v1/messages')
 })
 
 test('routed main activity uses the Ollama model default even when Claude requests a different effort', async () => {

@@ -7,7 +7,11 @@ import type { Menu } from './menu'
 import { modelChoices, modelLabel } from './catalog'
 import { desktopEffort } from './native-effort'
 
-export type UIState = ViewState & { activity?: ActivityState; isDark?: boolean; showResponseSpeed?: boolean }
+export type UIState = ViewState & { activity?: ActivityState; isDark?: boolean; showResponseSpeed?: boolean; routingHeldOff?: boolean }
+
+export const APPROVAL_URL = 'https://github.com/ollama/ollama-claude-mod#approve-ollama-in-managed-settings'
+const HELD_OFF = 'Claude answered instead of Ollama. Your organization lets only plugins it manages route requests.'
+export const HELD_OFF_STATUS = `${HELD_OFF} Ask an administrator to approve Ollama: ${APPROVAL_URL}`
 
 export type UIActions = {
   setMode: (mode: Mode | 'never') => Promise<void>
@@ -68,7 +72,7 @@ function workerName(row: SubagentActivity): string {
 
 export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: UIState, actions: UIActions) {
   const els = $.ui.resolve(e)
-  const { Box, Button, Input, Select, Text } = els
+  const { Box, Button, Input, Link, Select, Text } = els
   const { preferences, showResponseSpeed = false } = state
   const model = preferences.model
   const effort = preferences.mode === 'full' ? preferences.fullEffort : preferences.subagentEffort
@@ -182,6 +186,10 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
           </Button>
         )}
       </Box>
+      {preferences.enabled && state.routingHeldOff ? <Box key="held-off" flexDirection="row" flexWrap="wrap" columnGap={1}>
+        <Text color="warning">{HELD_OFF}</Text>
+        <Link href={APPROVAL_URL} label="Ask an administrator to approve Ollama" />
+      </Box> : null}
       {notice ? <Text key="notice">{notice}</Text> : null}
       {shown.map(row => <Box key={`subagent-${row.id}`} flexDirection="row" alignItems="center" columnGap={2} paddingLeft={isDesktop ? 2 : 1}>
         <Box flexDirection="row" alignItems="center" columnGap={1} flexGrow={1} flexShrink={1} minWidth={0}>

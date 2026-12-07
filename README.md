@@ -74,6 +74,10 @@ Ask an administrator to merge both entries below into Claude Code's managed sett
 }
 ```
 
+If your managed settings also set `strictKnownMarketplaces`, add the same GitHub source there.
+
+Until an administrator approves the plugin, Claude answers requests meant for Ollama. After the first one, the Ollama bar says so and links to these steps, and `/ollama status` reports it.
+
 After the managed plugin loads, start a new Code chat in Claude Desktop. Choose your model with `/ollama model MODEL`, then run `/ollama full`. Confirm **Full** with `/ollama status`. Send a prompt and check that the request count under **Settings → Advanced → Ollama usage** increases after the reply.
 
 ## Uninstall

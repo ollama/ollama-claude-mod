@@ -46,6 +46,27 @@ const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active in
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
 
+// Where an organization manages Claude Code, its guard keeps the engine's
+// model requests from plugins the organization has not approved. The step
+// still runs here, so a routed step that ends without this module hearing any
+// engine request went to Claude. Count what is heard rather than inspecting
+// the guard, whose seat and rules are the host's.
+let engineRequests = 0
+let heldOff = false
+
+export function routingHeldOff(): boolean {
+  return heldOff
+}
+
+function setHeldOff($: EngineInterface, value: boolean): void {
+  if (heldOff === value) return
+  heldOff = value
+  try {
+    if (value) $.ui.log('Ollama routing held off: Claude Code did not pass a routed model request to the Ollama mod, so Claude answered it. Approve ollama@ollama in managed settings.', { to: 'debug' })
+    $.ui.invalidate('ui.render')
+  } catch { /* Diagnostics and redraws cannot change delivery. */ }
+}
+
 async function fail($: EngineInterface, run: Run, phase: string, reason: string, status?: number) {
   const firstFailure = !run.failed
   run.failed = true
@@ -268,12 +289,14 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
   else await updateAgentActivity($, run.sessionId, e.agentId, row => ({ ...row, model, running: true, failed: undefined }))
   let firstOutput: Promise<number | undefined> | undefined
   let delivered = false
+  const heardBefore = engineRequests
   try {
     // No catch/retry around this stream: an error after delivery may follow a
     // tool call. Retrying here could execute it twice.
     const stream = next(e)
     const result = e.agentId ? yield* stream : yield* observeFirstOutput(stream, () => { firstOutput = activityTime($) })
     delivered = true
+    if (routed && !run.failed && engineRequests === heardBefore) setHeldOff($, true)
     const ended = firstOutput && await activityTime($)
     const began = await firstOutput
     if (run.accepted && !run.failed) await recordOllamaUsage($, run.sessionId, result.usage)
@@ -388,6 +411,10 @@ function matchesStepModel(model: string | undefined, step: string): boolean {
 }
 
 export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2]) {
+  if (next.origin.plugin === 'engine') {
+    engineRequests++
+    setHeldOff($, false)
+  }
   // Only inspect the engine's messages requests. Conversation and auxiliary
   // markers below decide which of those belong to this run.
   if (next.origin.plugin !== 'engine' || !/\/v1\/messages(?:\?|$)/.test(e.url) || typeof e.init?.body !== 'string') return next(e)

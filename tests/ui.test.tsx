@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { EngineInterface, Hook, On } from 'claude-code'
 import type { UIState } from '../hooks/ui'
 import { desktopEffort } from '../hooks/native-effort'
+import { APPROVAL_URL } from '../hooks/ui'
 
 const initial: UIState = {
   preferences: { enabled: true, mode: 'full', model: 'first', fullEffort: 'high', subagentEffort: 'on' },
@@ -945,6 +946,40 @@ for (const surface of ['desktop', 'terminal'] as const) {
     await ui.unmount()
   })
 }
+
+test('a routed request held off by the organization shows approval guidance while Ollama is on', async ($, on) => {
+  const fixture = setup(on)
+  fixture.http(() => ({ value: { status: 200, ok: true, headers: {}, text: '{}' } }))
+  const logs: string[] = []
+  on('ui.log', (_, e) => { logs.push(e.text); return { value: undefined } })
+  // The test's turn.step hook stands in for the engine. Like Claude Code's
+  // organization guard, it answers without raising this mod's http.fetch hook.
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'done' }
+    return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn' as const,
+      usage: { model: 'claude-native', input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }
+  })
+  const command = (args: string) => $.command.run({ command: 'ollama', args } as Parameters<typeof $.command.run>[0])
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'desktop', component: 'AbovePrompt', requestId: 'held-off', props })
+  expect(await ui.find({ key: 'held-off' })).toBeUndefined()
+  expect((await command('status')).text).toBe('Ollama · Full · first')
+
+  for await (const _chunk of $.turn.step({ turnId: 'held-off-turn', index: 0, model: 'claude-native', messageCount: 1 })) { /* drain */ }
+  await fixture.clock.settle()
+  expect(await ui.find({ key: 'held-off' })).toBeDefined()
+  expect((await ui.find({ type: 'Link' }))?.props).toMatchObject({ href: APPROVAL_URL, label: 'Ask an administrator to approve Ollama' })
+  expect((await command('status')).text).toBe(`Ollama · Full · first\nClaude answered instead of Ollama. Your organization lets only plugins it manages route requests. Ask an administrator to approve Ollama: ${APPROVAL_URL}`)
+  expect(logs.filter(text => text.startsWith('Ollama routing held off'))).toHaveLength(1)
+
+  // Off sends everything to Claude on purpose, so the guidance has nothing to explain.
+  await command('off')
+  await fixture.clock.settle()
+  expect(await ui.find({ key: 'held-off' })).toBeUndefined()
+  await command('subagent')
+  await fixture.clock.settle()
+  expect(await ui.find({ key: 'held-off' })).toBeDefined()
+  await ui.unmount()
+})
 
 test('/ollama model selects one model independently of routing', async ($, on) => {
   const fixture = setup(on)

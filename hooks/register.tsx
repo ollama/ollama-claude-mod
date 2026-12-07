@@ -4,8 +4,8 @@ import type { Preferences } from './settings'
 import { getConnection, saveConnection } from './ollama'
 import { loadModels, syncNativePicker } from './discovery'
 import { copyChatPreferences, getPreferences, notice, preferenceOwner, readView, rememberClear, updateView } from './runtime'
-import { modeLabels, renderUI } from './ui'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from './execution'
+import { HELD_OFF_STATUS, modeLabels, renderUI } from './ui'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse, routingHeldOff } from './execution'
 import { isCurrentMainSwitch, modelSwitched, refreshModelCatalog } from './models'
 import { refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { composeRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
@@ -229,7 +229,7 @@ export const register: Register = on => {
       const preferences = await getPreferences($)
       if (command === 'model') return { text: `Ollama model · ${preferences.model}`, isTextDisplayOnly: true }
       if (!preferences.enabled) return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
-      return { text: `Ollama · ${modeLabels[preferences.mode]} · ${preferences.model}`, isTextDisplayOnly: true }
+      return { text: `Ollama · ${modeLabels[preferences.mode]} · ${preferences.model}${routingHeldOff() ? `\n${HELD_OFF_STATUS}` : ''}`, isTextDisplayOnly: true }
     } catch (error) { return { text: message(error), isTextDisplayOnly: true, exitCode: 1 } }
   })
 
@@ -293,7 +293,7 @@ export const register: Register = on => {
     const activity = await readActivity($).catch(() => undefined)
     const appearance = await readAppearance($).catch(() => ({ isDark: true }))
     const showResponseSpeed = (await $.store.get(SHOW_RESPONSE_SPEED).catch(() => false)) === true
-    const state = { ...current, ...(preferences ? { preferences } : {}), activity, ...appearance, showResponseSpeed }
+    const state = { ...current, ...(preferences ? { preferences } : {}), activity, ...appearance, showResponseSpeed, routingHeldOff: routingHeldOff() }
     return renderUI($, e, state, {
       setMode: async value => {
         try { await persist($, value === 'never' ? { enabled: false } : { enabled: true, mode: value }, owner) }
