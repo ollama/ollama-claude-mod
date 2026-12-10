@@ -411,7 +411,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   const compacting = hasHeader(e.init.headers, 'x-claude-code-compaction')
   const loop = compacting ? compactionLoop(header(e.init.headers, 'x-claude-code-agent-id'))
     : header(e.init.headers, 'x-claude-code-agent-id') || (header(e.init.headers, 'x-claude-code-agent-type') ? forkedLoop() : MAIN)
-  const run = compacting ? compactions.get(loop) : loop ? inFlight.get(loop) : undefined
+  let run = compacting ? compactions.get(loop) : loop ? inFlight.get(loop) : undefined
   let body: Body
   try { body = JSON.parse(e.init.body) }
   catch { return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : next(e) }
@@ -446,6 +446,10 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   // Matching the active step's chosen model AND a conversation marker prevents
   // unrelated permission classifiers, suggestions and tool-side calls routing.
   const auxiliary = tools.length > 0 && tools.every(tool => tool.input_schema === undefined)
+  // A tool's side request in this loop, such as WebFetch reading a page with
+  // the small model, names its own model and sends neither tools nor a thread.
+  // Handle it as it is between steps, rather than as this step's request.
+  if (run && !tools.length && !body.thread && !matchesStepModel(body.model, run.stepModel)) run = undefined
   if (!run) {
     if (knownConversation && !auxiliary && body.model && await isOllamaModel($, body.model)) {
       // With no step to own this request, do not report a failure against the chat.

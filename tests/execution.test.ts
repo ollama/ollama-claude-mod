@@ -369,6 +369,27 @@ test('a conversation with a different model stops before either provider receive
   expect(f.sent).toEqual([])
 })
 
+test('a tool-less request for another model during a routed step goes native and leaves the step routed', async () => {
+  const f = fixture()
+  // WebFetch reads a page with the small model while the step is in flight.
+  const side = () => {
+    const request = f.request('claude-small')
+    const { tools: _tools, ...body } = JSON.parse(String(request.init?.body))
+    return executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
+  }
+  await f.step(f.id, 'claude-native', async model => {
+    expect((await side()).deny).toBeUndefined()
+    expect((await executionFetch(f.engine, f.request(model), f.transport)).deny).toBeUndefined()
+    expect((await side()).deny).toBeUndefined()
+  })
+  expect(f.sent.map(request => [request.url, JSON.parse(String(request.init?.body)).model])).toEqual([
+    ['https://api.anthropic.com/v1/messages', 'claude-small'],
+    ['http://127.0.0.1:11434/v1/messages', 'ollama-model'],
+    ['https://api.anthropic.com/v1/messages', 'claude-small'],
+  ])
+  expect(f.logs.filter(log => log.to === 'transcript')).toEqual([])
+})
+
 test('routes the resolved default and extended-context wire IDs without changing the host step', async () => {
   const f = fixture()
   for (const [selected, wire] of [['default', 'claude-opus-5-5'], ['claude-opus-4-6[1m]', 'claude-opus-4-6']] as const) {
