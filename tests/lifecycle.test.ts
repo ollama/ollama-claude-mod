@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
-import { copyChatPreferences, getPreferences, preferenceOwner } from '../hooks/runtime'
+import { copyChatPreferences, forgetAliasedPreferences, getPreferences, preferenceOwner } from '../hooks/runtime'
 import { DEFAULT_PREFERENCES, loadPreferences, savePreference, savePreferences } from '../hooks/settings'
 
 import { getConnection } from '../hooks/ollama'
@@ -20,6 +20,8 @@ function desktop() {
     store: {
       get: async (key: string) => values.has(key) ? structuredClone(values.get(key)) : undefined,
       set: async (key: string, value: unknown) => { writes.push(key); values.set(key, structuredClone(value)) },
+      keys: async () => [...values.keys()],
+      delete: async (key: string) => { values.delete(key) },
     },
   } as EngineInterface
   return {
@@ -47,6 +49,32 @@ test('Desktop process replacement keeps choices through the exact host identity'
   await savePreference($, other, 'mode', 'full')
   fixture.move('other-chat-after-clear', HOST_B)
   expect((await getPreferences($)).model).toBe('kimi-k3.1-pro:cloud')
+})
+
+test('a new Desktop alias leaves no record under the process session ID', async () => {
+  const fixture = desktop()
+  const $ = fixture.engine
+  fixture.move('cli-fresh', HOST_B)
+  expect(await getPreferences($)).toEqual(DEFAULT_PREFERENCES)
+  expect(fixture.values.get('chat-owner-v1:cli-fresh')).toBe(`desktop:${HOST_B}`)
+  expect(fixture.values.has(`preferences:${encodeURIComponent(`desktop:${HOST_B}`)}`)).toBe(true)
+  expect(fixture.values.has('preferences:cli-fresh')).toBe(false)
+})
+
+test('records left under aliased session IDs are dropped without changing any chat', async () => {
+  const fixture = desktop()
+  const $ = fixture.engine
+  // An earlier version kept this chat's choices under its session ID.
+  await loadPreferences($, 'cli-before-clear', chosen)
+  await getPreferences($)
+  fixture.values.set('preferences:cli-before-clear:model', { version: 1, value: 'first' })
+  await loadPreferences($, 'terminal-chat', { ...chosen, model: 'first' })
+  await forgetAliasedPreferences($)
+  expect([...fixture.values.keys()].filter(key => key.startsWith('preferences:')))
+    .toEqual([`preferences:${encodeURIComponent(`desktop:${HOST_A}`)}`, 'preferences:terminal-chat'])
+  expect(await getPreferences($)).toEqual(chosen)
+  fixture.move('terminal-chat', '', 'cli')
+  expect((await getPreferences($)).model).toBe('first')
 })
 
 test('CLI resume follows the saved Desktop alias and updates the same choices', async () => {

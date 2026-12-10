@@ -3,7 +3,7 @@ import { loadPreferences, savePreferences } from './settings'
 import type { Preferences } from './settings'
 import { getConnection, saveConnection } from './ollama'
 import { loadModels, syncNativePicker } from './discovery'
-import { copyChatPreferences, getPreferences, notice, preferenceOwner, readView, rememberClear, updateView } from './runtime'
+import { copyChatPreferences, forgetAliasedPreferences, getPreferences, notice, preferenceOwner, readView, rememberClear, updateView } from './runtime'
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, moveLegacyTemplates, recordWorkerResponse } from './execution'
 import { isCurrentMainSwitch, modelSwitched, refreshModelCatalog } from './models'
@@ -127,6 +127,7 @@ export const register: Register = on => {
     await resetWindows($, true).catch(() => undefined)
     // Shrink a store left large by earlier versions before startup reads it.
     await moveLegacyTemplates($).catch(() => undefined)
+    await forgetAliasedPreferences($).catch(() => undefined)
     const started = await next(e)
     await resetActivity($, await $.session.id()).catch(() => undefined)
     await refreshAppearance($).catch(() => undefined)

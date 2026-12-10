@@ -34,6 +34,18 @@ export async function preferenceOwner($: EngineInterface, sessionId: string): Pr
   return owner
 }
 
+// Once a session ID has an alias, every read and write goes to the alias's
+// owner. Earlier versions still left a preferences record under each Desktop
+// process's own session ID, and every store call parses them all. Drop them.
+export async function forgetAliasedPreferences($: EngineInterface): Promise<void> {
+  const keys = await $.store.keys()
+  const aliased = new Set(keys.filter(name => name.startsWith('chat-owner-v1:')).map(name => `preferences:${name.slice('chat-owner-v1:'.length)}`))
+  for (const name of keys) {
+    // Session IDs are URI-encoded in both keys, so a field record's chat is its first two parts.
+    if (aliased.has(name.split(':').slice(0, 2).join(':'))) await $.store.delete(name)
+  }
+}
+
 export async function copyChatPreferences($: EngineInterface, sourceId: string, targetId: string): Promise<Preferences> {
   const source = await preferenceOwner($, sourceId)
   await copyPreferences($, source, targetId)

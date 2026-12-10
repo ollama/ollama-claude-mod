@@ -124,13 +124,13 @@ async function readDefaults($: EngineInterface): Promise<SavedPreferences> {
   }
 }
 
-async function loadSaved($: EngineInterface, sessionId: string, defaults?: SavedPreferences): Promise<SavedPreferences> {
+async function loadSaved($: EngineInterface, sessionId: string, defaults?: SavedPreferences, write = true): Promise<SavedPreferences> {
   const release = await lock(`chat:${key(sessionId)}`)
   try {
     const saved = await readStored($, sessionId)
     if (saved) return saved
     const seed = defaults === undefined ? await readDefaults($) : preferenceRecord({ version: 2, value: defaults }).value
-    await $.store.set(key(sessionId), { version: 2, value: seed })
+    if (write) await $.store.set(key(sessionId), { version: 2, value: seed })
     return seed
   } finally {
     release()
@@ -196,6 +196,8 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
 
 export async function copyPreferences($: EngineInterface, sourceId: string, targetId: string): Promise<Preferences> {
   // Never hold both locks: clear/branch can overlap with edits to the source.
-  const source = await loadSaved($, sourceId)
+  // A source with no record of its own, such as a Desktop process's session
+  // ID when its alias is made, gets none: nothing would read it again.
+  const source = await loadSaved($, sourceId, undefined, false)
   return effectivePreferences(await loadSaved($, targetId, source))
 }
