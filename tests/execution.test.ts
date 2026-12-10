@@ -1357,6 +1357,19 @@ test('routed failures publish one safe model-specific notice while retaining the
   }
 })
 
+test('a later success on the same model clears its failure notice and leaves other notices', async () => {
+  const f = fixture('full', true)
+  const unavailable = Object.assign(async () => ({ value: { ...ok.value, status: 503, ok: false } }),
+    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), unavailable) })
+  expect((await readView(f.engine)).notice).toContain('Ollama ollama-model · response · HTTP 503')
+  await f.step(`${f.id}-recovered`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  expect((await readView(f.engine)).notice).toBe('')
+  await updateView(f.engine, state => ({ ...state, notice: 'Could not save this change. Try again.' }))
+  await f.step(`${f.id}-saved`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  expect((await readView(f.engine)).notice).toBe('Could not save this change. Try again.')
+})
+
 test('late failures cannot overwrite a new chat, newer turn, model choice or retry notice', async () => {
   for (const changed of ['chat', 'turn', 'model', 'notice']) {
     const f = fixture('full', true)

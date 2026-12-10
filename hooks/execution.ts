@@ -47,6 +47,10 @@ const OUTSIDE_STEP = 'Claude Code requested an Ollama model outside an active in
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
 
+function label(model: string): string {
+  return model.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200)
+}
+
 async function fail($: EngineInterface, run: Run, phase: string, reason: string, status?: number, headers?: Record<string, string>) {
   const firstFailure = !run.failed
   run.failed = true
@@ -60,7 +64,7 @@ async function fail($: EngineInterface, run: Run, phase: string, reason: string,
   run.failure = phase === 'connection' ? detail
     : phase === 'history' ? `Ollama history failed: ${detail}`
     : `Ollama ${phase} failed${status ? ` (HTTP ${status})` : ''}: ${detail} Change model with /model or Ollama settings, then start a new turn.`
-  const model = run.model.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200)
+  const model = label(run.model)
   if (phase === 'connection' && run.connection) invalidateStaleConnection(run.connection.base, false)
   // The engine keeps the response body, so only headers can identify a failure.
   // Ollama's cloud proxy passes on these two, and JSON drops the absent ones.
@@ -583,6 +587,13 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
       await updateView($, state => state.owner === run.sessionId && state.endpoint === base && state.connectionIssue === run.previousConnectionIssue
         ? { ...state, connected: true, connectionIssue: undefined } : state).catch(() => undefined)
       run.previousConnectionIssue = undefined
+    }
+    // A success on this model retires the failure notice it found showing,
+    // which otherwise stayed until a settings change.
+    const shown = run.previousNotice
+    if (shown?.startsWith(`Ollama ${label(run.model)} · `)) {
+      run.previousNotice = ''
+      await updateView($, state => state.owner === run.sessionId && state.notice === shown ? { ...state, notice: '' } : state).catch(() => undefined)
     }
     return response
   }
