@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook, TurnUsage } from 'claude-code'
 import { savePreference, type Preferences } from '../hooks/settings'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from '../hooks/execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, moveLegacyTemplates, recordWorkerResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
 import { readActivity, resetActivity } from '../hooks/activity'
 
@@ -19,10 +19,17 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   const stored = new Map<string, unknown>([[`preferences:${id}`, { version: 1, value: preferences }]])
   const states = new Map<string, { value: unknown; version: number }>()
   const logs: { text: string; to: string }[] = []
+  const files = new Map<string, string>()
+  const writes: string[] = []
   const engine = {
     ui: { log: (text: string, options?: { to?: string }) => logs.push({ text, to: options?.to ?? 'transcript' }) },
     session: { id: async () => sessionId, model: async () => sessionModel, messages: async () => [{ role: 'user', content: 'hello' }, { role: 'assistant', content: [{ type: 'text', text: 'previous reply' }] }] },
     store: { get: async (key: string) => stored.get(key), set: async (key: string, value: unknown) => { stored.set(key, value) }, keys: async () => [...stored.keys()], delete: async (key: string) => { stored.delete(key) } },
+    fs: {
+      write: async (path: string, text: string) => { writes.push(path); files.set(path, text) },
+      read: async (path: string) => { const text = files.get(path); if (text === undefined) throw new Error(`ENOENT: ${path}`); return text },
+    },
+    process: { hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/plugin-data' }) },
     env: { get: async () => undefined },
     settings: { read: async () => ({}) },
     state: {
@@ -54,7 +61,14 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     const stream = executionStep(engine, { turnId, index, model: nativeModel, messageCount: 1, ...(agentId ? { agentId } : {}) }, downstream as unknown as Parameters<Hook<'turn.step'>>[2])
     for await (const _chunk of stream) { /* drain */ }
   }
-  return { id, engine, preferences, stored, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
+  // The template file this chat loop's index entry names, parsed.
+  function savedTemplate(loop = 'main'): Record<string, unknown> | undefined {
+    const index = (stored.get('request-template-index-v1') ?? []) as { key: string; slot: number }[]
+    const slot = index.find(entry => entry.key === JSON.stringify([sessionId, loop]))?.slot
+    const text = slot === undefined ? undefined : files.get(`/plugin-data/request-templates/${slot}.json`)
+    return text === undefined ? undefined : JSON.parse(text)
+  }
+  return { id, engine, preferences, stored, files, writes, savedTemplate, controller, sent, transport, request, step, logs, setSessionId: (value: string) => { sessionId = value }, setSessionModel: (value: string) => { sessionModel = value } }
 }
 
 test('Ollama totals combine completed main and subagent requests, include cached input, and exclude native fallback', async () => {
@@ -742,7 +756,7 @@ test('tool search updates the forwarded and cached tool definitions during conti
     expect(f.sent.at(-1)?.url).toBe('http://127.0.0.1:11434/v1/messages')
     expect(sent.tools).toEqual(loaded)
     expect(sent.messages.at(-1)).toEqual(delta[0])
-    expect((f.stored.get(key) as { tools: unknown }).tools).toEqual(loaded)
+    expect(f.savedTemplate()?.tools).toEqual(loaded)
 
     await f.step(f.id, 'claude-original', async model => {
       const request = f.request(model)
@@ -760,8 +774,9 @@ test('native full requests seed only system and tools for a later Ollama run', a
     body.thread = { type: 'create' }
     await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
   })
-  const saved = f.stored.get(`request-template-v1:${JSON.stringify([f.id, 'main'])}`) as Record<string, unknown>
-  expect(Object.keys(saved).sort()).toEqual(['system', 'tools', 'version'])
+  const saved = f.savedTemplate() as Record<string, unknown>
+  expect(Object.keys(saved).sort()).toEqual(['key', 'system', 'tools', 'version'])
+  expect([...f.stored.keys()].some(key => key.startsWith('request-template-v1:'))).toBe(false)
   expect(saved.messages).toBe(undefined)
   expect(saved.headers).toBe(undefined)
   f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, mode: 'full' } })
@@ -797,6 +812,7 @@ test('a failed Ollama request does not seed a successful template', async () => 
   }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
   await f.step(f.id, 'claude-original', async model => { await executionFetch(f.engine, f.request(model), next) })
   expect(f.stored.get(`request-template-v1:${JSON.stringify([f.id, 'main'])}`)).toBe(undefined)
+  expect(f.savedTemplate()).toBe(undefined)
   expect(f.sent.length).toBe(1)
 })
 
@@ -814,6 +830,62 @@ test('reload cache accepts realistic Desktop templates and bounds their UTF-8 by
   }
 })
 
+
+test('templates are kept in slot files, out of the store, and an unchanged one is written once', async () => {
+  const f = fixture()
+  for (const index of [0, 1, 2]) {
+    await f.step(f.id, 'claude-original', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, index)
+    await executionComplete(f.engine, { turnId: f.id, answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' },
+      (async () => ({ text: 'done' })) as unknown as Parameters<Hook<'turn.complete'>>[2])
+  }
+  expect(f.writes).toEqual(['/plugin-data/request-templates/0.json'])
+  expect(f.savedTemplate()?.tools).toEqual([{ type: 'custom', name: 'Read', input_schema: {} }])
+  expect([...f.stored.keys()].filter(key => key.startsWith('request-template'))).toEqual(['request-template-index-v1'])
+})
+
+test('templates from the store move to slot files and still restore a reloaded chat', async () => {
+  const f = fixture()
+  const system = [{ type: 'text', text: 'original system' }]
+  const tools = [{ type: 'custom', name: 'Read', input_schema: {} }]
+  const legacy = `request-template-v1:${JSON.stringify([f.id, 'main'])}`
+  f.stored.set(legacy, { version: 1, system, tools })
+  f.stored.set('request-template-v1:["broken","main"]', { version: 1, system, messages: [] })
+  await moveLegacyTemplates(f.engine)
+  expect([...f.stored.keys()].some(key => key.startsWith('request-template-v1:'))).toBe(false)
+  expect(f.savedTemplate()).toEqual({ version: 1, system, tools, key: JSON.stringify([f.id, 'main']) })
+  await f.step(f.id, 'claude-original', async model => {
+    const request = f.request(model)
+    await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify({ model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] }) } }, f.transport)
+  })
+  expect(f.sent).toHaveLength(1)
+  expect(JSON.parse(String(f.sent[0]?.init?.body)).system).toEqual(system)
+})
+
+test('a slot another chat has since claimed is not read as this chat template', async () => {
+  const f = fixture()
+  f.stored.set('request-template-index-v1', [{ key: JSON.stringify([f.id, 'main']), slot: 3 }])
+  f.files.set('/plugin-data/request-templates/3.json', JSON.stringify({ version: 1, system: 'other chat', tools: [], key: JSON.stringify(['other', 'main']) }))
+  await f.step(f.id, 'claude-original', async model => {
+    const request = f.request(model)
+    await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify({ model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] }) } }, f.transport)
+  })
+  expect(f.sent).toHaveLength(0)
+})
+
+test('templates reuse eight slots and replace the least recently saved chat', async () => {
+  const f = fixture()
+  for (let chat = 0; chat < 9; chat++) {
+    f.setSessionId(`${f.id}-chat-${chat}`)
+    f.stored.set(`preferences:${f.id}-chat-${chat}`, { version: 1, value: f.preferences })
+    await f.step(`${f.id}-turn-${chat}`, 'claude-original', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  }
+  const index = f.stored.get('request-template-index-v1') as { key: string; slot: number }[]
+  expect(index).toHaveLength(8)
+  expect(index.some(entry => entry.key === JSON.stringify([`${f.id}-chat-0`, 'main']))).toBe(false)
+  expect(index.at(-1)).toEqual({ key: JSON.stringify([`${f.id}-chat-8`, 'main']), slot: 0 })
+  expect(new Set(index.map(entry => entry.slot)).size).toBe(8)
+  expect(f.files.size).toBe(8)
+})
 
 test('continued native user delta replaces a normalized pending tail without duplicating it', async () => {
   const f = fixture()

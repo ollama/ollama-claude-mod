@@ -110,12 +110,42 @@ function historyKey(run: Run, loop: string): string {
   return JSON.stringify([run.sessionId, loop])
 }
 
-const TEMPLATE_PREFIX = 'request-template-v1:'
+// The host rereads and rewrites the plugin's whole $.store file on every call,
+// and each session keeps that peak. Request templates are 150-250 KB each, so
+// they live in their own slot files under the plugin's data folder. The store
+// keeps only a small index of which chat loop owns which slot.
+const LEGACY_TEMPLATE_PREFIX = 'request-template-v1:'
+const TEMPLATE_INDEX = 'request-template-index-v1'
 const MAX_TEMPLATE_BYTES = 256_000
 const MAX_TEMPLATES = 8
+type Slot = { key: string; slot: number }
+// The text this process last wrote for each loop, so an unchanged template is
+// not written again on every request.
+const savedTemplates = new Map<string, string>()
+let templateFolder: Promise<string> | undefined
+let templateQueue: Promise<unknown> = Promise.resolve()
 
-function templateKey(run: Run, loop: string): string {
-  return `${TEMPLATE_PREFIX}${historyKey(run, loop)}`
+// One template operation at a time in this process, so concurrent loops never
+// pick the same free slot or read a file while it is being written.
+function queued<T>(operation: () => Promise<T>): Promise<T> {
+  const result = templateQueue.then(operation)
+  templateQueue = result.catch(() => undefined)
+  return result
+}
+
+function slots(value: unknown): Slot[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((entry): entry is Slot => !!entry && typeof entry === 'object' && typeof entry.key === 'string' &&
+    Number.isSafeInteger(entry.slot) && entry.slot >= 0 && entry.slot < MAX_TEMPLATES)
+}
+
+async function templateFile($: EngineInterface, slot: number): Promise<string> {
+  templateFolder ??= $.process.hookEnv().then(env => {
+    if (!env.CLAUDE_PLUGIN_DATA) throw new Error('The plugin data folder is unavailable.')
+    return `${env.CLAUDE_PLUGIN_DATA.replace(/[\\/]+$/, '')}/request-templates`
+  })
+  try { return `${await templateFolder}/${slot}.json` }
+  catch (error) { templateFolder = undefined; throw error }
 }
 
 function template(value: unknown): Body | undefined {
@@ -130,15 +160,62 @@ function template(value: unknown): Body | undefined {
   return { system: saved.system as Body['system'], ...(saved.tools !== undefined ? { tools: saved.tools as Body['tools'] } : {}) }
 }
 
+// Reuse the loop's slot, else a free one, else the least recently saved one.
+// Another process can claim the same slot at once: each file names its loop,
+// and a read that finds a different loop treats the template as missing.
+async function writeTemplate($: EngineInterface, key: string, value: Body & { version: 1 }): Promise<void> {
+  const text = JSON.stringify({ ...value, key })
+  if (savedTemplates.get(key) === text) return
+  const index = slots(await $.store.get(TEMPLATE_INDEX))
+  const used = new Set(index.map(entry => entry.slot))
+  const slot = index.find(entry => entry.key === key)?.slot ??
+    Array.from({ length: MAX_TEMPLATES }, (_, n) => n).find(n => !used.has(n)) ?? index[0]!.slot
+  await $.fs.write(await templateFile($, slot), text)
+  await $.store.set(TEMPLATE_INDEX, [...index.filter(entry => entry.key !== key && entry.slot !== slot), { key, slot }])
+  savedTemplates.delete(key)
+  savedTemplates.set(key, text)
+  for (const old of [...savedTemplates.keys()].slice(0, Math.max(0, savedTemplates.size - MAX_TEMPLATES))) savedTemplates.delete(old)
+}
+
+// Earlier versions kept templates in $.store. Move them to slot files when a
+// session starts. Until then, a reloaded chat still reads its old entry.
+export function moveLegacyTemplates($: EngineInterface): Promise<void> {
+  return queued(async () => {
+    for (const name of (await $.store.keys()).filter(one => one.startsWith(LEGACY_TEMPLATE_PREFIX))) {
+      const value = template(await $.store.get(name))
+      if (value) await writeTemplate($, name.slice(LEGACY_TEMPLATE_PREFIX.length), { version: 1, ...value })
+      await $.store.delete(name)
+    }
+  })
+}
+
 async function saveTemplate($: EngineInterface, run: Run, loop: string, body: Body): Promise<void> {
   try {
-    const value = { version: 1, system: body.system, tools: body.tools }
+    const value = { version: 1 as const, system: body.system, tools: body.tools }
     if (!template(value)) return
-    const key = templateKey(run, loop)
-    const keys = (await $.store.keys()).filter(one => one.startsWith(TEMPLATE_PREFIX) && one !== key)
-    for (const old of keys.slice(0, Math.max(0, keys.length - MAX_TEMPLATES + 1))) await $.store.delete(old)
-    await $.store.set(key, value)
+    await queued(() => writeTemplate($, historyKey(run, loop), value))
   } catch { /* A cache failure never changes delivery or recovery. */ }
+}
+
+function loadTemplate($: EngineInterface, run: Run, loop: string): Promise<Body | undefined> {
+  const key = historyKey(run, loop)
+  return queued(async () => {
+    const entry = slots(await $.store.get(TEMPLATE_INDEX)).find(one => one.key === key)
+    if (!entry) return template(await $.store.get(`${LEGACY_TEMPLATE_PREFIX}${key}`))
+    const saved: unknown = JSON.parse(await $.fs.read(await templateFile($, entry.slot)))
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved) || (saved as Slot).key !== key) return undefined
+    const { key: _, ...value } = saved as Record<string, unknown>
+    return template(value)
+  })
+}
+
+function forgetTemplate($: EngineInterface, run: Run, loop: string): Promise<void> {
+  const key = historyKey(run, loop)
+  return queued(async () => {
+    savedTemplates.delete(key)
+    const index = slots(await $.store.get(TEMPLATE_INDEX))
+    if (index.some(entry => entry.key === key)) await $.store.set(TEMPLATE_INDEX, index.filter(entry => entry.key !== key))
+  })
 }
 
 function remember($: EngineInterface, run: Run, loop: string, body: Body): void {
@@ -358,7 +435,7 @@ export async function executionComplete($: Parameters<Hook<'turn.complete'>>[0],
         await updateAgentActivity($, run.sessionId, e.agentId, row => ({ ...row, running: false, failed: run.failed || run.activityFailed || !completed || e.isAborted || e.reason !== 'answer' }))
         await releaseWindow($, run).catch(() => undefined)
         history.delete(historyKey(run, e.agentId))
-        void $.store.delete(templateKey(run, e.agentId)).catch(() => undefined)
+        void forgetTemplate($, run, e.agentId).catch(() => undefined)
       }
       agents.delete(e.agentId)
       inFlight.delete(e.agentId)
@@ -495,7 +572,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
     const entry = history.get(historyKey(run, loop))
     let before = entry?.request
     if (!before) {
-      try { before = template(await $.store.get(templateKey(run, loop))) }
+      try { before = await loadTemplate($, run, loop) }
       catch { /* Missing or unreadable templates cannot reconstruct a request. */ }
       if (next.signal.aborted) return { deny: 'Request cancelled.' }
     }
