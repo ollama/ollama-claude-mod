@@ -1183,7 +1183,7 @@ test('parallel workers keep their model through tool-result and inline-system co
 })
 
 
-test('Ollama failures log only model, phase, status and a safe reason through the host', async () => {
+test('Ollama failures log only model, phase, status, a safe reason and trace headers through the host', async () => {
   for (const phase of ['connection', 'preparation', 'transport', 'response', 'restriction'] as const) {
     const f = fixture()
     if (phase === 'connection') f.stored.set('connection-v1', 123)
@@ -1191,7 +1191,7 @@ test('Ollama failures log only model, phase, status and a safe reason through th
     const next = Object.assign(async (e: FetchInput) => {
       f.sent.push(e)
       if (phase === 'transport') throw new Error('secret transport token')
-      return { value: { ...ok.value, status: 429, ok: false, text: 'secret response body' } }
+      return { value: { ...ok.value, status: 429, ok: false, text: 'secret response body', headers: { 'x-request-id': 'upstream-request', 'retry-after': '30', 'set-cookie': 'secret' } } }
     }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
     await f.step(f.id, 'claude-original', async model => {
       const request = f.request(model)
@@ -1213,6 +1213,7 @@ test('Ollama failures log only model, phase, status and a safe reason through th
     expect(diagnostic.model).toBe('ollama-model')
     expect(diagnostic.phase).toBe(phase === 'restriction' ? 'request' : phase === 'transport' ? 'connection' : phase)
     if (phase === 'preparation' || phase === 'response') expect(diagnostic.status).toBe(429)
+    if (phase === 'response') expect(diagnostic).toMatchObject({ requestId: 'upstream-request', retryAfter: '30' })
     const visible = f.logs.filter(log => log.to === 'transcript')
     expect(visible).toHaveLength(1)
     expect(visible[0]!.text).toContain('Ollama request failed (ollama-model')
