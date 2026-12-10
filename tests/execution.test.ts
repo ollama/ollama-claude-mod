@@ -325,6 +325,24 @@ test('resuming an active worker retains its captured settings until completion',
   expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['ollama-model', 'claude-native'])
 })
 
+test('a live worker whose turn failed starts its next turn with current settings', async () => {
+  const f = fixture('subagent')
+  const agentId = `${f.id}-worker`
+  await executionSpawn(f.engine, { parentModel: 'claude-native', prompt: 'Work', description: 'Work', subagentType: 'Explore' } as Parameters<Hook<'agent.spawn'>>[1],
+    (async () => ({ agentId, model: 'claude-native' })) as unknown as Parameters<Hook<'agent.spawn'>>[2])
+  const unavailable = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: { ...ok.value, status: 503, ok: false } } },
+    { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+  await f.step(`${f.id}-failed`, 'claude-native', async model => {
+    expect((await executionFetch(f.engine, f.request(model, agentId), unavailable)).deny).toContain('HTTP 503')
+  }, agentId)
+  // The worker stays live (no turn.complete) while the user picks another model.
+  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, model: 'replacement-model' } })
+  await f.step(`${f.id}-next`, 'claude-native', async model => {
+    expect((await executionFetch(f.engine, f.request(model, agentId), f.transport)).deny).toBeUndefined()
+  }, agentId)
+  expect(f.sent.map(request => JSON.parse(String(request.init?.body)).model)).toEqual(['ollama-model', 'replacement-model'])
+})
+
 test('Off and Subagents preserve native model changes within the main turn', async () => {
   for (const enabled of [false, true]) {
     const f = fixture('subagent')

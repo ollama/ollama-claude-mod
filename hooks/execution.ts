@@ -34,6 +34,7 @@ type Run = {
   activityFailed?: boolean
   activityEffort?: Thinking
   forked?: boolean
+  turnId?: string
 }
 const turns = new Map<string, Run>()
 const agents = new Map<string, Run>()
@@ -256,8 +257,17 @@ export async function* executionStep($: Parameters<Hook<'turn.step'>>[0], e: Par
     run = await snapshot($, e.model, false)
     if (run) turns.set(e.turnId, run)
   }
+  // A failure ends its own turn. A live worker's next turn, such as one a
+  // message resumes, captures current settings instead of repeating it.
+  if (e.agentId && run?.failed && run.turnId && run.turnId !== e.turnId) {
+    const stale = run
+    run = Object.assign(await snapshot($, e.model, true), { workflow: stale.workflow, forked: stale.forked })
+    agents.set(e.agentId, run)
+    await releaseWindow($, stale).catch(() => undefined)
+  }
   if (!run && e.agentId) run = await adoptWorker($, e.agentId, e.model)
   if (!run) return yield* next(e)
+  run.turnId = e.turnId
   // A fallback can change the host's model between steps of the same turn.
   run.stepModel = e.model
   const routed = Boolean(run.model)
