@@ -1183,15 +1183,15 @@ test('parallel workers keep their model through tool-result and inline-system co
 })
 
 
-test('Ollama failures log only model, phase, status and a safe reason through the host', async () => {
+test('Ollama failures retain response bodies only in debug logs, with safe notices and no request data', async () => {
   for (const phase of ['connection', 'preparation', 'transport', 'response', 'restriction'] as const) {
     const f = fixture()
     if (phase === 'connection') f.stored.set('connection-v1', 123)
-    if (phase === 'preparation') f.engine.http.fetch = async () => ({ status: 429, ok: false, text: 'secret server body', headers: {} })
+    if (phase === 'preparation') f.engine.http.fetch = async () => ({ status: 429, ok: false, text: '{"error":"model lookup rate limit"}', headers: {} })
     const next = Object.assign(async (e: FetchInput) => {
       f.sent.push(e)
       if (phase === 'transport') throw new Error('secret transport token')
-      return { value: { ...ok.value, status: 429, ok: false, text: 'secret response body' } }
+      return { value: { ...ok.value, status: 429, ok: false, text: '{"error":"inference rate limit"}' } }
     }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
     await f.step(f.id, 'claude-original', async model => {
       const request = f.request(model)
@@ -1213,11 +1213,78 @@ test('Ollama failures log only model, phase, status and a safe reason through th
     expect(diagnostic.model).toBe('ollama-model')
     expect(diagnostic.phase).toBe(phase === 'restriction' ? 'request' : phase === 'transport' ? 'connection' : phase)
     if (phase === 'preparation' || phase === 'response') expect(diagnostic.status).toBe(429)
+    expect(diagnostic.responseBody).toBe(phase === 'preparation' ? '{"error":"model lookup rate limit"}'
+      : phase === 'response' ? '{"error":"inference rate limit"}' : undefined)
     const visible = f.logs.filter(log => log.to === 'transcript')
     expect(visible).toHaveLength(1)
     expect(visible[0]!.text).toContain('Ollama request failed (ollama-model')
     expect(visible[0]!.text).toContain(diagnostic.reason)
+    expect(visible[0]!.text).not.toContain('model lookup rate limit')
+    expect(visible[0]!.text).not.toContain('inference rate limit')
     expect(f.logs.some(log => /secret|private.example|native-key|native-secret/.test(log.text))).toBe(false)
+  }
+})
+
+test('cloud error bodies redact credentials and stay out of denials and UI state', async () => {
+  for (const phase of ['preparation', 'response'] as const) {
+    const f = fixture('full', true)
+    f.stored.set('connection-v1', 'https://ollama.com')
+    f.engine.env.get = async name => name === 'OLLAMA_API_KEY' ? 'cloud-key-123' : undefined
+    const errorBody = '{"error":"backend runner crashed","detail":"cloud-key-123","api_key":"another-key"}'
+    const response = { ...ok.value, ok: false, status: 500, text: errorBody }
+    if (phase === 'preparation') f.engine.http.fetch = async () => response
+    const next = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: response } },
+      { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+    await f.step(f.id, 'claude-native', async model => {
+      const result = await executionFetch(f.engine, f.request(model), next)
+      expect(result.deny).toContain('HTTP 500')
+      expect(result.deny).not.toContain('backend runner crashed')
+      expect(await executionFetch(f.engine, f.request(model), next)).toEqual(result)
+    })
+    expect(f.sent).toHaveLength(phase === 'preparation' ? 0 : 1)
+    const debug = f.logs.filter(log => log.to === 'debug')
+    expect(debug).toHaveLength(1)
+    expect(JSON.parse(debug[0]!.text.replace('Ollama failure: ', '')).responseBody).toBe('{"error":"backend runner crashed","detail":"[REDACTED]","api_key":"[REDACTED]"}')
+    expect(f.logs.some(log => /cloud-key-123|another-key/.test(log.text))).toBe(false)
+    expect(f.logs.filter(log => log.to === 'transcript').some(log => log.text.includes('backend runner crashed'))).toBe(false)
+    expect((await readView(f.engine)).notice).not.toContain('backend runner crashed')
+  }
+})
+
+test('a native streaming HTTP error logs the missing body without replaying the request', async () => {
+  const f = fixture()
+  const next = Object.assign(async (e: FetchInput) => {
+    f.sent.push(e)
+    return { value: { ...ok.value, ok: false, status: 502, text: '', isStreaming: true as const } }
+  }, { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+  await f.step(f.id, 'claude-native', async model => {
+    const result = await executionFetch(f.engine, f.request(model), next)
+    expect(result.deny).toContain('HTTP 502')
+    expect(await executionFetch(f.engine, f.request(model), next)).toEqual(result)
+  })
+  expect(f.sent).toHaveLength(1)
+  const debug = f.logs.filter(log => log.to === 'debug')
+  expect(debug).toHaveLength(1)
+  expect(JSON.parse(debug[0]!.text.replace('Ollama failure: ', ''))).toMatchObject({ status: 502, responseBodyUnavailable: 'host-owned stream' })
+})
+
+test('failed diagnostic formatting or logging cannot change the HTTP denial or trigger a fallback', async () => {
+  for (const phase of ['preparation', 'response']) for (const failure of ['format', 'log']) {
+    const f = fixture()
+    if (failure === 'log') f.engine.ui.log = () => { throw new Error('Debug log unavailable') }
+    const response = { ...ok.value, ok: false, status: 500, get text() {
+      if (failure === 'format') throw new Error('Body unavailable')
+      return 'runner crashed'
+    } }
+    if (phase === 'preparation') f.engine.http.fetch = async () => response
+    const next = Object.assign(async (e: FetchInput) => { f.sent.push(e); return { value: response } },
+      { signal: f.controller.signal, origin: { plugin: 'engine', tier: 'core' } }) as unknown as FetchNext
+    await f.step(f.id, 'claude-native', async model => {
+      const result = await executionFetch(f.engine, f.request(model), next)
+      expect(result.deny).toContain('HTTP 500')
+      expect(await executionFetch(f.engine, f.request(model), next)).toEqual(result)
+    })
+    expect(f.sent).toHaveLength(phase === 'preparation' ? 0 : 1)
   }
 })
 

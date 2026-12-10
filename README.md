@@ -52,6 +52,12 @@ Enter these in an interactive Claude Code session with the mod loaded.
 
 Ask Claude to use subagents normally. The plugin applies your selection to native Agent calls.
 
+### Debug Ollama request failures
+
+Run `claude --debug-file ./ollama-debug.log` and search for `Ollama failure:`. Failed model-preparation and inference responses include `responseBody` when available, capped at 4,096 characters with `responseBodyTruncated: true` when shortened. Bodies appear only in debug logs. The configured API key and common credential fields are redacted; review logs for other sensitive text before sharing.
+
+Records also include `requestId` from `X-Request-ID` and `retryAfter` from `Retry-After` when present, including for Claude-owned streams. Claude-owned streams expose no body text. Their records say `responseBodyUnavailable: "host-owned stream"`. Capturing those bodies requires Claude HTTP-layer support or Ollama server logs.
+
 ## Approve Ollama in managed settings
 
 When Claude Code's organization guard (`cc-plugin-sec-default`) is active, the Ollama plugin must be organization-managed to route model requests.
