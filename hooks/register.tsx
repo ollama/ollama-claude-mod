@@ -23,6 +23,12 @@ function message(error: unknown): string {
 let refreshVersion = 0
 let preferenceRevision = 0
 let refreshedSession = ''
+// The status bar redraws on every activity change, and each store call parses
+// the whole store file: one preferences read is seven calls. Keep the last
+// read until this process saves preferences or the chat changes. Saves bump
+// the revision before and after they write.
+let drawn: { owner: string; revision: number; preferences: Preferences } | undefined
+let showSpeed: Promise<boolean> | undefined
 
 async function refresh($: EngineInterface, requested = false, ifStale = false): Promise<void> {
   const version = ++refreshVersion
@@ -71,6 +77,8 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
     const preferences = await loadPreferences($, savedOwner).catch(() => undefined)
     if (preferences && await $.session.id() === sessionId) await updateView($, current => ({ ...current, preferences }))
     throw error
+  } finally {
+    preferenceRevision++
   }
 }
 
@@ -163,6 +171,7 @@ export const register: Register = on => {
       const preferences = await getPreferences($).catch(() => undefined)
       if (await $.session.id() === owner) await updateView($, current => ({ ...current, ...(preferences ? { preferences } : {}), notice: message(error) }))
     }
+    preferenceRevision++
     await refreshConfiguredWindow($).catch(() => undefined)
     return result
   })
@@ -190,6 +199,7 @@ export const register: Register = on => {
       await updateView($, current => ({ ...current, preferences, notice: '' }))
       if (after !== refreshedSession) await refresh($)
     } catch (error) { await notice($, message(error)).catch(() => undefined) }
+    preferenceRevision++
     return result
   })
 
@@ -290,11 +300,14 @@ export const register: Register = on => {
       return next(e)
     }
     const owner = await $.session.id()
-    const preferences = await getPreferences($).catch(() => undefined)
+    const revision = preferenceRevision
+    const preferences = drawn?.owner === owner && drawn.revision === revision ? drawn.preferences
+      : await getPreferences($).then(value => { drawn = { owner, revision, preferences: value }; return value }, () => undefined)
     const current = await readView($)
     const activity = await readActivity($).catch(() => undefined)
     const appearance = await readAppearance($).catch(() => ({ isDark: true }))
-    const showResponseSpeed = (await $.store.get(SHOW_RESPONSE_SPEED).catch(() => false)) === true
+    showSpeed ??= $.store.get(SHOW_RESPONSE_SPEED).then(value => value === true, () => { showSpeed = undefined; return false })
+    const showResponseSpeed = await showSpeed
     const state = { ...current, ...(preferences ? { preferences } : {}), activity, ...appearance, showResponseSpeed }
     return renderUI($, e, state, {
       setMode: async value => {
@@ -306,6 +319,7 @@ export const register: Register = on => {
       setShowResponseSpeed: async show => {
         try {
           await $.store.set(SHOW_RESPONSE_SPEED, show)
+          showSpeed = Promise.resolve(show)
           $.ui.invalidate('ui.render')
         } catch (error) { if (await $.session.id() === owner) await notice($, message(error)) }
       },
