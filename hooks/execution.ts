@@ -238,7 +238,8 @@ async function continuesRememberedReply($: EngineInterface, entry?: HistoryEntry
 
 async function forwardNative($: EngineInterface, run: Run, loop: string, e: Parameters<Hook<'http.fetch'>>[1], next: Parameters<Hook<'http.fetch'>>[2], body: Body) {
   // The native engine resolves aliases when starting a step; raw HTTP cannot.
-  if (typeof e.init?.body === 'string' && JSON.parse(e.init.body).model === 'default') return { deny: CHOOSE_NATIVE }
+  // body is this request parsed once already; a cleaned copy keeps its model.
+  if (body.model === 'default') return { deny: CHOOSE_NATIVE }
   const result = await next(e)
   // Only a later Ollama continuation reads this, and it takes the messages from
   // the transcript. Keep the system prompt and tools, not the conversation.

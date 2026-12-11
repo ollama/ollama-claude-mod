@@ -1152,6 +1152,15 @@ test('a failed Ollama call does not forward a literal default alias in a native 
   expect(f.sent.length).toBe(1)
 })
 
+test('a native conversation request that still names the default alias is refused', async () => {
+  const f = fixture()
+  f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
+  await f.step(f.id, 'default', async model => {
+    expect((await executionFetch(f.engine, f.request(model), f.transport)).deny).toContain('Choose a Claude model with /model')
+  })
+  expect(f.sent).toEqual([])
+})
+
 test('the host resolves the default without the mod writing a model preference', async () => {
   const f = fixture()
   f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, enabled: false } })
