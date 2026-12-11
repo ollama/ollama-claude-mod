@@ -43,14 +43,16 @@ async function clearCatalogWarning($: EngineInterface): Promise<void> {
 // native picker rows because the picker reads raw settings, not settings.read.
 export async function refreshModelCatalog($: EngineInterface, models: OllamaModel[], complete = true): Promise<void> {
   const configured = catalog(await $.settings.read({ source: 'user' }))
-  const previous = [...catalogRows(await $.store.get(CATALOG_STORE)), ...configured]
+  const stored = catalogRows(await $.store.get(CATALOG_STORE))
+  const previous = [...stored, ...configured]
   const incoming = models.filter(model => !model.isDecision).map(modelRow)
   const rows = [...new Map([...(complete ? [] : previous), ...incoming].map(row => [row.model, row])).values()]
     .sort((a, b) => a.model.localeCompare(b.model))
   const value = JSON.stringify(rows)
   // The host may omit this optional /config row when two marketplace IDs load
   // the same plugin. Publish durable identity before attempting that registry.
-  await $.store.set(CATALOG_STORE, rows)
+  // A store write rewrites the whole store file, so skip an unchanged catalog.
+  if (JSON.stringify(stored) !== value) await $.store.set(CATALOG_STORE, rows)
   if (JSON.stringify(configured) === value) {
     await clearCatalogWarning($)
     return

@@ -16,15 +16,16 @@ function fixture(preferences: Preferences = { ...DEFAULT_PREFERENCES, model: 'lo
   let state = { shape: 'view-v2', value: { models, notice: '' } }
   const values = new Map<string, unknown>([['preferences:model-chat', { version: 1, value: preferences }]])
   const configs: unknown[] = []
+  const writes: string[] = []
   const engine = {
     session: { id: async () => id, model: async () => current },
     env: { get: async () => undefined },
-    store: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { values.set(key, value) } },
+    store: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { writes.push(key); values.set(key, value) } },
     state: { get: async () => ({ value: state, version: 0 }), set: async (_: unknown, value: typeof state) => { state = value; return { isSet: true, version: 1 } } },
     settings: { read: async (args?: { source?: string }) => !args?.source || args.source === 'user' ? user : {} },
     config: { list: async () => [{ key: 'ollama.modelCatalog' }], set: async (args: { key: string; value: string }) => { configs.push(args); user = config(JSON.parse(args.value)); return { value: args.value } } },
   } as unknown as EngineInterface
-  return { engine, values, configs, notice: (value?: string) => value === undefined ? state.value.notice : state.value.notice = value, select: (model: string) => { current = model }, move: (next: string) => { id = next }, user: (settings: Settings) => { user = settings } }
+  return { engine, values, configs, writes, notice: (value?: string) => value === undefined ? state.value.notice : state.value.notice = value, select: (model: string) => { current = model }, move: (next: string) => { id = next }, user: (settings: Settings) => { user = settings } }
 }
 async function apply(f: ReturnType<typeof fixture>, e: ClassicHookInputs['PostModelSwitch']) {
   f.select(e.to_model)
@@ -41,6 +42,7 @@ test('discovery updates only the internal catalog and skips identical writes', a
   expect(f.configs).toEqual([{ key: 'ollama.modelCatalog', value: JSON.stringify(rows) }])
   await refreshModelCatalog(f.engine, models)
   expect(f.configs.length).toBe(1)
+  expect(f.writes.filter(key => key === 'model-catalog-v1')).toHaveLength(1)
 })
 
 test('partial discovery retains model identity until a complete catalog replaces it', async () => {
