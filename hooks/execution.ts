@@ -1,5 +1,5 @@
 import type { EngineInterface, Hook } from 'claude-code'
-import type { Thinking } from '../types'
+import type { OllamaModel, Thinking } from '../types'
 import { getPreferences, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import { invalidateStaleConnection } from './discovery'
@@ -35,6 +35,8 @@ type Run = {
   activityEffort?: Thinking
   forked?: boolean
   turnId?: string
+  // The model's capabilities as this run's first request found them.
+  capabilities?: OllamaModel
 }
 const turns = new Map<string, Run>()
 const agents = new Map<string, Run>()
@@ -641,12 +643,15 @@ async function sendToOllama($: Parameters<Hook<'http.fetch'>>[0], run: Run, conn
     return fail($, run, 'request', 'Web search domain restrictions are not supported by this route.')
   }
   let request: Awaited<ReturnType<typeof prepareRequest>>
-  try { request = await prepareRequest($, whole, run.model, run.effort, connection) }
+  // Each step of a tool loop is a new request: ask Ollama for the model's
+  // capabilities once per run, not again before every step.
+  try { request = await prepareRequest($, whole, run.model, run.effort, connection, run.capabilities) }
   catch (error) {
     if (next.signal.aborted) return { deny: 'Request cancelled.' }
     if (error instanceof OllamaConnectionError) return fail($, run, 'connection', error.message)
     return fail($, run, 'preparation', 'The model capabilities or request could not be prepared. Check the selected model.', error instanceof OllamaRequestError ? error.status : undefined)
   }
+  run.capabilities = request.capabilities
   if (next.signal.aborted) return { deny: 'Request cancelled.' }
   let response: Awaited<ReturnType<typeof next>>
   try {

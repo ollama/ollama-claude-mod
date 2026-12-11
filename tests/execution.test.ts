@@ -1450,6 +1450,25 @@ test('routed failures publish one safe model-specific notice while retaining the
   }
 })
 
+test('later steps of a routed turn reuse the model capabilities its first request read', async () => {
+  const f = fixture()
+  const shows: string[] = []
+  const answer = f.engine.http.fetch
+  Object.assign(f.engine.http, { fetch: async (url: string, init?: unknown) => {
+    if (url.endsWith('/api/show')) shows.push(url)
+    return (answer as (url: string, init?: unknown) => Promise<unknown>)(url, init)
+  } })
+  await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, 0)
+  const firstStep = shows.length
+  for (const index of [1, 2]) {
+    await f.step(f.id, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) }, undefined, index)
+  }
+  expect(shows.length).toBe(firstStep)
+  expect(f.sent).toHaveLength(3)
+  await f.step(`${f.id}-next`, 'claude-native', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  expect(shows.length).toBeGreaterThan(firstStep)
+})
+
 test('a later success on the same model clears its failure notice and leaves other notices', async () => {
   const f = fixture('full', true)
   const unavailable = Object.assign(async () => ({ value: { ...ok.value, status: 503, ok: false } }),

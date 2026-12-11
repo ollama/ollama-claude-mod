@@ -110,9 +110,10 @@ export async function prepareRequest(
   model: string,
   effort: Thinking | undefined,
   connection: Connection,
-): Promise<{ url: string; init: HttpInit; effectiveEffort?: Thinking }> {
+  known?: OllamaModel,
+): Promise<{ url: string; init: HttpInit; effectiveEffort?: Thinking; capabilities: OllamaModel }> {
   if (!model.trim()) throw new Error('Choose an Ollama model.')
-  const capabilities = await showModel($, connection, model)
+  const capabilities = known ?? await showModel($, connection, model)
   // Omit an unsupported override so Ollama resolves its own model default.
   const supportedEffort = effort !== undefined && capabilities.efforts.includes(effort) ? effort : undefined
   // Ollama gives an explicit thinking switch precedence over named effort.
@@ -124,6 +125,7 @@ export async function prepareRequest(
   }
   return {
     url: `${connection.base}/v1/messages`,
+    capabilities,
     effectiveEffort: supportedEffort ?? capabilities.defaultEffort,
     init: {
       method: 'POST',
