@@ -3,6 +3,9 @@ import { getPreferences } from './runtime'
 
 const PREFIX = 'ollama routing: '
 const LEGACY_PREFIX = 'ollama-chat routing: '
+const OFF = `${PREFIX}Off for new work; use native Claude Code models.`
+// The routing note each chat was last sent by this process.
+const sent = new Map<string, string>()
 const NOTE = /(^|\n)ollama(?:-chat)? routing: [^\n]*/g
 const SECTION = {
   id: 'ollama:routing',
@@ -19,7 +22,7 @@ async function routingNote($: EngineInterface): Promise<string> {
     const owner = await $.session.id()
     const preferences = await getPreferences($)
     if (owner !== await $.session.id()) return `${PREFIX}Settings changed with the chat; the current target is not confirmed.`
-    if (!preferences.enabled) return `${PREFIX}Off for new work; use native Claude Code models.`
+    if (!preferences.enabled) return OFF
     const model = JSON.stringify(preferences.model)
     const intent = preferences.mode === 'full'
       ? `Full; configured target ${model} for this conversation and native subagents`
@@ -38,7 +41,15 @@ export async function composeRoutingContext($: EngineInterface, e: Parameters<Ho
 
 export async function submitRoutingContext($: EngineInterface, e: Parameters<Hook<'prompt.submit'>>[1], next: Parameters<Hook<'prompt.submit'>>[2]) {
   const context = (e.context ?? []).filter(text => !text.startsWith(PREFIX) && !text.startsWith(LEGACY_PREFIX))
-  return next({ ...e, context: [...context, await routingNote($)] })
+  const note = await routingNote($)
+  // Repeating "Off" on every prompt only costs tokens. Say it once, when a
+  // chat this process told about routing is switched Off; a chat that has only
+  // ever been Off gets no note.
+  const owner = await $.session.id().catch(() => '')
+  const last = sent.get(owner)
+  if (note === OFF && (last === undefined || last === OFF)) return next({ ...e, context })
+  sent.set(owner, note)
+  return next({ ...e, context: [...context, note] })
 }
 
 // A prompt typed during a turn is stored later. Refresh only our own note at

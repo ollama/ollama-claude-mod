@@ -3,15 +3,15 @@ import type { EngineInterface, Hook } from 'claude-code'
 import type { Preferences } from '../types'
 import { composeRoutingContext, refreshQueuedRoutingContext, submitRoutingContext } from '../hooks/context'
 
-function fixture() {
-  let preferences: Preferences = { enabled: true, mode: 'full', model: 'configured-model' }
+function fixture(chat = 'context-chat', initial: Preferences = { enabled: true, mode: 'full', model: 'configured-model' }) {
+  let preferences = initial
   let unreadable = false
   const engine = {
-    session: { id: async () => 'context-chat' },
+    session: { id: async () => chat },
     env: { get: async () => undefined },
     store: { get: async (key: string) => {
       if (unreadable) throw new Error('unreadable')
-      return key === 'preferences:context-chat' ? { version: 1, value: preferences } : undefined
+      return key === `preferences:${chat}` ? { version: 1, value: preferences } : undefined
     } },
   } as unknown as EngineInterface
   return { engine, set: (next: Preferences) => { preferences = next }, fail: () => { unreadable = true } }
@@ -46,6 +46,16 @@ test('each submitted prompt carries configured routing while preserving text and
   expect((await submit(f.engine)).context?.[1]).toBe('ollama routing: Off for new work; use native Claude Code models.')
   f.fail()
   expect((await submit(f.engine)).context?.[1]?.includes('Current settings could not be read')).toBe(true)
+})
+
+test('a chat only ever Off gets no routing note, and switching Off says so once', async () => {
+  const f = fixture('off-chat', { enabled: false, mode: 'full', model: 'configured-model' })
+  for (let prompt = 0; prompt < 2; prompt++) expect((await submit(f.engine)).context).toEqual(['Other plugin context'])
+  f.set({ enabled: true, mode: 'subagent', model: 'configured-model' })
+  expect((await submit(f.engine)).context?.[1]).toContain('Subagents;')
+  f.set({ enabled: false, mode: 'subagent', model: 'configured-model' })
+  expect((await submit(f.engine)).context?.[1]).toBe('ollama routing: Off for new work; use native Claude Code models.')
+  expect((await submit(f.engine)).context).toEqual(['Other plugin context'])
 })
 
 test('queued context updates our routing note at append time and leaves unrelated text intact', async () => {
