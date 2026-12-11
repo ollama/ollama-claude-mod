@@ -240,8 +240,10 @@ async function forwardNative($: EngineInterface, run: Run, loop: string, e: Para
   // The native engine resolves aliases when starting a step; raw HTTP cannot.
   if (typeof e.init?.body === 'string' && JSON.parse(e.init.body).model === 'default') return { deny: CHOOSE_NATIVE }
   const result = await next(e)
-  if (result.value?.ok) {
-    if ((body.thread === undefined || body.thread.type === 'create') && body.system !== undefined) remember($, run, loop, { ...body, thread: undefined })
+  // Only a later Ollama continuation reads this, and it takes the messages from
+  // the transcript. Keep the system prompt and tools, not the conversation.
+  if (result.value?.ok && (body.thread === undefined || body.thread.type === 'create') && body.system !== undefined) {
+    remember($, run, loop, { system: body.system, tools: body.tools })
   }
   return result
 }
