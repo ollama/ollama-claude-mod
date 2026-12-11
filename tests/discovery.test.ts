@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, HttpInit, ProcessRunInit } from 'claude-code'
-import { loadModels, syncNativePicker } from '../hooks/discovery'
+import { invalidateStaleConnection, loadModels, syncNativePicker } from '../hooks/discovery'
 import { CLOUD_CATALOG } from '../hooks/catalog'
 import type { Discovery } from '../hooks/ollama'
 
@@ -50,12 +50,38 @@ function fixture(name: string) {
 
 test('a rediscovered model list is written to the store only when it changes', async () => {
   const f = fixture('unchanged-discovery')
+  const key = `model-discovery-v1:${encodeURIComponent(f.connection.base)}`
   await loadModels(f.engine, f.connection, true)
   await loadModels(f.engine, f.connection, true)
-  expect(f.writes).toEqual([`model-discovery-v1:${encodeURIComponent(f.connection.base)}`])
+  expect(f.writes.filter(name => name === key)).toHaveLength(1)
   f.models(['new-local'])
   await loadModels(f.engine, f.connection, true)
-  expect(f.writes).toHaveLength(2)
+  expect(f.writes.filter(name => name === key)).toHaveLength(2)
+})
+
+test('a new session reuses another session complete discovery from the last five minutes', async () => {
+  const saved = [{ name: 'shared', isCloud: false, isDecision: false, contextLength: 0, efforts: [] }]
+  for (const [name, age, unreachable] of [['fresh-discovery', 60000, false], ['stale-discovery', 300000, false], ['unreachable-discovery', 60000, true]] as const) {
+    const f = fixture(name)
+    const at = `model-discovery-at-v1:${encodeURIComponent(f.connection.base)}`
+    f.advance(600000)
+    f.values.set(`model-discovery-v1:${encodeURIComponent(f.connection.base)}`, saved)
+    f.values.set(at, 600000 - age)
+    if (unreachable) invalidateStaleConnection(f.connection.base, false)
+    const discovery = await loadModels(f.engine, f.connection)
+    if (name !== 'fresh-discovery') {
+      // A complete discovery records when it finished, for the next session.
+      expect(f.requests.length).toBeGreaterThan(0)
+      expect(f.values.get(at)).toBe(600000)
+      continue
+    }
+    expect(discovery).toEqual({ models: saved, complete: true, connected: true })
+    expect(f.requests).toEqual([])
+    expect(f.writes).toEqual([])
+    // A refresh the user asks for still asks Ollama.
+    await loadModels(f.engine, f.connection, true)
+    expect(f.requests.length).toBeGreaterThan(0)
+  }
 })
 
 test('model discovery shares pending requests, caches for five minutes, and finds newly released models', async () => {

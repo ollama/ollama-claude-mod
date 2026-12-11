@@ -11,16 +11,26 @@ const cached = new Map<string, Cached>()
 const pending = new Map<string, Promise<Discovery>>()
 // The model list the store holds for each endpoint, as far as this process knows.
 const stored = new Map<string, string>()
+// Endpoints a request from this process has failed to reach since its last
+// success: a discovery another session saved is no evidence they are back.
+const unreachable = new Set<string>()
 let syncing = Promise.resolve()
 let synchronized = ''
 let conflicts = 0
 
 export function invalidateStaleConnection(base: string, connected: boolean): void {
   if (cached.get(base)?.discovery.connected !== connected) cached.delete(base)
+  if (connected) unreachable.delete(base)
+  else unreachable.add(base)
 }
 
 function cacheKey(base: string): string {
   return `model-discovery-v1:${encodeURIComponent(base)}`
+}
+
+// When the last complete discovery of an endpoint finished, in any session.
+function discoveredKey(base: string): string {
+  return `model-discovery-at-v1:${encodeURIComponent(base)}`
 }
 
 function savedModels(value: unknown): OllamaModel[] {
@@ -48,6 +58,17 @@ export async function loadModels($: EngineInterface, connection: Connection, for
   const operation = (async () => {
     const before = previous?.discovery.models ?? await readCachedModels($, connection)
     if (!previous) stored.set(base, JSON.stringify(before))
+    // Each new session, Desktop's /clear included, would otherwise ask Ollama
+    // and ollama.com about every model again. Reuse another session's complete
+    // discovery from the last few minutes.
+    if (!force && !previous && before.length && !unreachable.has(base)) {
+      const at = await $.store.get(discoveredKey(base)).catch(() => undefined)
+      if (typeof at === 'number' && now >= at && now - at < MAX_AGE) {
+        const reused: Discovery = { models: before, complete: true, connected: true }
+        cached.set(base, { at, discovery: reused })
+        return reused
+      }
+    }
     let discovery: Discovery
     try {
       discovery = await discoverModels($, connection)
@@ -58,6 +79,10 @@ export async function loadModels($: EngineInterface, connection: Connection, for
       const text = JSON.stringify(discovery.models)
       if (receivedModels && stored.get(base) !== text) {
         await $.store.set(cacheKey(base), discovery.models).then(() => { stored.set(base, text) }, () => undefined)
+      }
+      if (discovery.complete && discovery.connected && stored.get(base) === text) {
+        unreachable.delete(base)
+        await $.store.set(discoveredKey(base), now).catch(() => undefined)
       }
     } catch {
       discovery = { models: before, connected: false, complete: false, connectionIssue: 'Could not load the Ollama model list. Open Settings → Advanced and refresh.' }

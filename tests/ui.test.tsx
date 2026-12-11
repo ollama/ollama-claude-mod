@@ -141,6 +141,23 @@ test('opening either picker shares cached discovery and refreshes native rows wh
   await ui.unmount()
 })
 
+test('a session started minutes after another reuses its model discovery', async ($, on) => {
+  const endpoint = 'http://reused-discovery:11434'
+  const f = setup(on, { ...initial, endpoint })
+  const requests: string[] = []
+  f.http((_, e) => { requests.push(e.url); return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ models: [], capabilities: ['tools'] }) } } })
+  await f.clock.advance(600000)
+  f.values.set(`model-discovery-at-v1:${encodeURIComponent(endpoint)}`, f.clock.now() - 60000)
+  f.session('reused-discovery-session')
+  on('classic.SessionStart', () => ({}))
+  on('settings.read', () => ({ value: {} }))
+  on('config.set', (_, e) => ({ value: e.value }))
+  await $.classic.SessionStart({ source: 'startup', session_id: 'reused-discovery-session' })
+  await f.clock.settle()
+  expect(requests.filter(url => url.endsWith('/api/tags'))).toEqual([])
+  expect(f.state().models.map(model => model.name)).toEqual(['first', 'second'])
+})
+
 test('status bar redraws reuse their store reads until preferences change', async ($, on) => {
   const f = setup(on)
   const summary = async () => JSON.stringify(await ui.find({ key: 'summary' }))

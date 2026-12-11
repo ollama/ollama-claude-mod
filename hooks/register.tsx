@@ -41,7 +41,7 @@ async function refresh($: EngineInterface, requested = false, ifStale = false): 
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => ({ ...current, ...(revision === preferenceRevision ? { preferences } : {}),
       ...(current.endpoint !== connection.base ? { connected: false, connectionIssue: undefined, notice: '' } : {}), endpoint: connection.base }))
-    const discovery = await loadModels($, connection, !ifStale)
+    const discovery = await loadModels($, connection, requested)
     const { models, connected, connectionIssue } = discovery
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => ({ ...current, models, connected, connectionIssue, notice: requested ? '' : current.notice }))
