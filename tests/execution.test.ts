@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook, TurnUsage } from 'claude-code'
 import { savePreference, type Preferences } from '../hooks/settings'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, moveLegacyTemplates, recordWorkerResponse } from '../hooks/execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, moveLegacyTemplates, recordWorkerResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
 import { readActivity, resetActivity } from '../hooks/activity'
 
@@ -859,6 +859,25 @@ test('templates from the store move to slot files and still restore a reloaded c
   })
   expect(f.sent).toHaveLength(1)
   expect(JSON.parse(String(f.sent[0]?.init?.body)).system).toEqual(system)
+})
+
+test('an ended chat drops its request from memory and continues from its saved template', async () => {
+  const f = fixture()
+  let reads = 0
+  const read = f.engine.fs.read
+  Object.assign(f.engine.fs, { read: async (...args: Parameters<typeof read>) => { reads++; return read(...args) } })
+  const continuation = async (turn: string) => f.step(turn, 'claude-original', async model => {
+    const request = f.request(model)
+    await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify({ model, thread: { type: 'continue' }, messages: [{ role: 'user', content: 'next' }] }) } }, f.transport)
+  })
+  await f.step(f.id, 'claude-original', async model => { await executionFetch(f.engine, f.request(model), f.transport) })
+  await continuation(`${f.id}-held`)
+  expect(reads).toBe(0)
+  forgetChat(f.id)
+  await continuation(`${f.id}-ended`)
+  expect(reads).toBe(1)
+  expect(f.sent.map(request => request.url)).toEqual(Array(3).fill('http://127.0.0.1:11434/v1/messages'))
+  expect(JSON.parse(String(f.sent[2]?.init?.body)).system).toEqual(JSON.parse(String(f.sent[0]?.init?.body)).system)
 })
 
 test('a slot another chat has since claimed is not read as this chat template', async () => {

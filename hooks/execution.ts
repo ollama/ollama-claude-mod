@@ -112,6 +112,14 @@ function historyKey(run: Run, loop: string): string {
   return JSON.stringify([run.sessionId, loop])
 }
 
+// A chat's last request stays in memory for its continuations, the whole
+// conversation for a routed chat. Once its session ends (a terminal /clear
+// or /resume keeps the process), a later resume rebuilds from the saved
+// template instead. Subagents still running keep theirs until they complete.
+export function forgetChat(sessionId: string): void {
+  history.delete(JSON.stringify([sessionId, MAIN]))
+}
+
 // The host rereads and rewrites the plugin's whole $.store file on every call,
 // and each session keeps that peak. Request templates are 150-250 KB each, so
 // they live in their own slot files under the plugin's data folder. The store

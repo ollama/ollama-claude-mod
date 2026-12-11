@@ -5,7 +5,7 @@ import { getConnection, saveConnection } from './ollama'
 import { loadModels, syncNativePicker } from './discovery'
 import { copyChatPreferences, forgetAliasedPreferences, getPreferences, notice, preferenceOwner, readView, rememberClear, updateView } from './runtime'
 import { modeLabels, renderUI } from './ui'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, moveLegacyTemplates, recordWorkerResponse } from './execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, moveLegacyTemplates, recordWorkerResponse } from './execution'
 import { isCurrentMainSwitch, modelSwitched, refreshModelCatalog } from './models'
 import { refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { composeRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
@@ -181,6 +181,7 @@ export const register: Register = on => {
     if (await isLaunched($)) return next(e)
     stopPulse()
     if (e.reason === 'clear') rememberClear(e.sessionId)
+    forgetChat(e.sessionId)
     await resetWindows($).catch(() => undefined)
     return next(e)
   })
