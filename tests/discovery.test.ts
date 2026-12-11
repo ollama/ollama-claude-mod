@@ -8,6 +8,7 @@ function fixture(name: string) {
   const base = `http://${name}:11434`
   const values = new Map<string, unknown>([['connection-v1', base]])
   const requests: string[] = []
+  const writes: string[] = []
   const processes: { argv: readonly string[]; init?: ProcessRunInit }[] = []
   let now = 0
   let local = ['old-local']
@@ -21,7 +22,7 @@ function fixture(name: string) {
     plugin: { root: '/plugin with spaces' },
     clock: { now: async () => now },
     env: { get: async (key: string) => key === 'CLAUDE_CODE_ENTRYPOINT' ? entrypoint : undefined },
-    store: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { values.set(key, value) } },
+    store: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { writes.push(key); values.set(key, value) } },
     http: { fetch: async (url: string, init?: HttpInit) => {
       requests.push(url)
       if (offline || cloudOffline && url === CLOUD_CATALOG) throw new Error('offline')
@@ -36,7 +37,7 @@ function fixture(name: string) {
     } },
   } as unknown as EngineInterface
   return {
-    engine, values, requests, processes, connection: { base, key: '' },
+    engine, values, requests, writes, processes, connection: { base, key: '' },
     advance: (ms: number) => { now += ms },
     models: (names: string[], cloudNames = cloud) => { local = names; cloud = cloudNames },
     offline: (value: boolean) => { offline = value },
@@ -46,6 +47,16 @@ function fixture(name: string) {
     exit: (code: number) => { exitCode = code },
   }
 }
+
+test('a rediscovered model list is written to the store only when it changes', async () => {
+  const f = fixture('unchanged-discovery')
+  await loadModels(f.engine, f.connection, true)
+  await loadModels(f.engine, f.connection, true)
+  expect(f.writes).toEqual([`model-discovery-v1:${encodeURIComponent(f.connection.base)}`])
+  f.models(['new-local'])
+  await loadModels(f.engine, f.connection, true)
+  expect(f.writes).toHaveLength(2)
+})
 
 test('model discovery shares pending requests, caches for five minutes, and finds newly released models', async () => {
   const f = fixture('cached-discovery')

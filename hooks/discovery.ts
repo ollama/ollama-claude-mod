@@ -9,6 +9,8 @@ const RETRY_AFTER = 30 * 1000
 type Cached = { at: number; discovery: Discovery }
 const cached = new Map<string, Cached>()
 const pending = new Map<string, Promise<Discovery>>()
+// The model list the store holds for each endpoint, as far as this process knows.
+const stored = new Map<string, string>()
 let syncing = Promise.resolve()
 let synchronized = ''
 let conflicts = 0
@@ -45,13 +47,18 @@ export async function loadModels($: EngineInterface, connection: Connection, for
   if (loading) return loading
   const operation = (async () => {
     const before = previous?.discovery.models ?? await readCachedModels($, connection)
+    if (!previous) stored.set(base, JSON.stringify(before))
     let discovery: Discovery
     try {
       discovery = await discoverModels($, connection)
       const receivedModels = discovery.connected || discovery.models.length > 0
       if (!discovery.complete) discovery.models = mergeModels(discovery.models, before)
-      // Failure to save a cache must not discard a usable live catalog.
-      if (receivedModels) await $.store.set(cacheKey(base), discovery.models).catch(() => undefined)
+      // Failure to save a cache must not discard a usable live catalog. Each
+      // set rewrites the whole store file, so skip a list the store already holds.
+      const text = JSON.stringify(discovery.models)
+      if (receivedModels && stored.get(base) !== text) {
+        await $.store.set(cacheKey(base), discovery.models).then(() => { stored.set(base, text) }, () => undefined)
+      }
     } catch {
       discovery = { models: before, connected: false, complete: false, connectionIssue: 'Could not load the Ollama model list. Open Settings → Advanced and refresh.' }
     }
