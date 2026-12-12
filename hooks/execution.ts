@@ -154,7 +154,7 @@ async function forwardNative($: EngineInterface, run: Run, loop: string, e: Para
   if (typeof e.init?.body === 'string' && JSON.parse(e.init.body).model === 'default') return { deny: CHOOSE_NATIVE }
   const result = await next(e)
   if (result.value?.ok) {
-    if ((body.thread === undefined || body.thread.type === 'create') && body.system !== undefined) remember($, run, loop, { ...body, thread: undefined })
+    if ((body.thread === undefined || body.thread.type === 'create' || body.thread.type === 'none') && body.system !== undefined) remember($, run, loop, { ...body, thread: undefined })
   }
   return result
 }
@@ -424,7 +424,10 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
     return next(cleaned ? { ...e, init: { ...e.init, body: cleaned } } : e)
   }
   const tools = body.tools ?? []
-  const continued = body.thread?.type !== undefined && body.thread.type !== 'create'
+  // 'none' means server-side threading is off for this request: the full
+  // conversation already arrives in body.messages, same as a fresh 'create'.
+  // Only 'continue' needs this plugin's own history reconstruction.
+  const continued = body.thread?.type === 'continue'
   const knownConversation = (Array.isArray(body.system) && body.system.some(block => block.text?.startsWith('x-anthropic-billing-header:'))) || body.thread !== undefined
   // Matching the active step's chosen model AND a conversation marker prevents
   // unrelated permission classifiers, suggestions and tool-side calls routing.
@@ -460,7 +463,7 @@ export async function executionFetch($: Parameters<Hook<'http.fetch'>>[0], e: Pa
   }
   if (next.signal.aborted) return { deny: 'Request cancelled.' }
   if (!run.connection) return fail($, run, 'connection', INVALID_CONNECTION)
-  if (body.thread !== undefined && body.thread.type !== 'create' && body.thread.type !== 'continue') {
+  if (body.thread !== undefined && body.thread.type !== 'create' && body.thread.type !== 'continue' && body.thread.type !== 'none') {
     return fail($, run, 'history', 'This conversation continuation is not supported.')
   }
   let whole: Body = { ...body, thread: undefined }
@@ -532,7 +535,7 @@ async function compactionFetch($: Parameters<Hook<'http.fetch'>>[0], run: Run | 
   }
   if (next.signal.aborted) return { deny: 'Request cancelled.' }
   if (!run.connection) return fail($, run, 'connection', INVALID_CONNECTION)
-  if (body.thread !== undefined && body.thread.type !== 'create') {
+  if (body.thread !== undefined && body.thread.type !== 'create' && body.thread.type !== 'none') {
     return fail($, run, 'history', 'This compaction request continues a conversation thread, which is not supported.')
   }
   return sendToOllama($, run, run.connection, { ...body, thread: undefined }, next, () => {})
