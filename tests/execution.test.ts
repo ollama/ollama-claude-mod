@@ -1382,6 +1382,17 @@ test('unsupported threaded requests and malformed bodies never leak to native in
 })
 
 
+test('a request with no server-side threading ("none") is treated as a fresh turn, not denied', async () => {
+  const f = fixture()
+  await f.step(f.id, 'claude-original', async model => {
+    const request = f.request(model)
+    const body = { ...JSON.parse(request.init.body as string), thread: { type: 'none' } }
+    const result = await executionFetch(f.engine, { ...request, init: { ...request.init, body: JSON.stringify(body) } }, f.transport)
+    expect(result.deny).toBe(undefined)
+  })
+  expect(f.sent.length).toBe(1)
+})
+
 test('routed failures publish one safe model-specific notice while retaining the original failure', async () => {
   for (const phase of ['response', 'host', 'stream'] as const) {
     const f = fixture('full', true)
