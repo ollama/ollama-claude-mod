@@ -5,7 +5,7 @@ const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 // Reads OLLAMA_HOST as Ollama's envconfig.ConnectableHost does: scheme and
 // port are optional, the default port follows the scheme, a path is dropped,
 // and an unspecified bind address means this computer.
-export function ollamaHost(value = ''): string {
+function ollamaHost(value = ''): string {
   const raw = value.trim()
   if (raw === 'ollama.com') {
     return 'https://ollama.com:443'
@@ -31,7 +31,13 @@ export function connectionAddress(value: string): string {
   return url.origin
 }
 
-type Show = { parameters?: string; model_info?: Record<string, unknown>; thinking?: { values?: unknown[]; default?: unknown } }
+export type Show = {
+  capabilities?: string[]
+  remote_host?: string
+  parameters?: string
+  model_info?: Record<string, unknown>
+  thinking?: { values?: unknown[]; default?: unknown }
+}
 
 function parseThinking(value: unknown): Thinking | undefined {
   if (value === false) return 'off'
@@ -42,8 +48,7 @@ function parseThinking(value: unknown): Thinking | undefined {
 // /api/show names the context length after the model's architecture, as in
 // `kimi-k3.context_length`. Its thinking.values hold the model's effort names,
 // and false and true where the model can turn thinking off and on.
-export function parseShow(text: string): Pick<OllamaModel, 'contextLength' | 'parameterContext' | 'efforts' | 'defaultEffort'> {
-  const show = JSON.parse(text) as Show
+export function parseShow(show: Show): Pick<OllamaModel, 'vision' | 'contextLength' | 'parameterContext' | 'efforts' | 'defaultEffort'> {
   const info = show.model_info ?? {}
   const architecture = info['general.architecture']
   const lengths = Object.entries(info).filter(([key]) => key.endsWith('.context_length'))
@@ -54,6 +59,7 @@ export function parseShow(text: string): Pick<OllamaModel, 'contextLength' | 'pa
   const parameter = /^\s*num_ctx\s+(\d+)\s*$/m.exec(show.parameters ?? '')
   const parameterContext = parameter ? Number(parameter[1]) : undefined
   return {
+    vision: show.capabilities?.includes('vision'),
     contextLength: Number.isSafeInteger(length) && Number(length) > 0 ? Number(length) : 0,
     ...(parameterContext && Number.isSafeInteger(parameterContext) ? { parameterContext } : {}),
     efforts,
@@ -61,7 +67,17 @@ export function parseShow(text: string): Pick<OllamaModel, 'contextLength' | 'pa
   }
 }
 
-type Block = { type: string; text?: string; signature?: string; id?: string; tool_use_id?: string; input_schema?: unknown; allowed_domains?: string[]; blocked_domains?: string[]; cache_control?: { ttl?: string; scope?: string } }
+type Block = {
+  type: string
+  text?: string
+  signature?: string
+  id?: string
+  tool_use_id?: string
+  content?: string | Block[]
+  input_schema?: unknown
+  allowed_domains?: string[]
+  blocked_domains?: string[]
+}
 type Message = { role: string; content: string | Block[] }
 type Body = {
   model?: string
@@ -69,16 +85,6 @@ type Body = {
   thread?: { type?: string }
   tools?: Block[]
   messages?: Message[]
-}
-
-// A continuation usually omits the system prompt and tools. ToolSearch can
-// supply an updated tool list, which replaces the cached list. Ollama keeps
-// no thread, so rebuild the history with the reply and incoming messages.
-export function wholeRequest(before: Body, request: Body, reply: Message | undefined): Body {
-  const added = request.messages ?? []
-  const replied = reply !== undefined && added[0]?.role !== 'assistant' ? [reply] : []
-
-  return { ...request, system: before.system, tools: request.tools ?? before.tools, thread: undefined, messages: [...(before.messages ?? []), ...replied, ...added] }
 }
 
 export function toolResultsMatch(reply: Message, added: Message[]): boolean {
@@ -89,16 +95,30 @@ export function toolResultsMatch(reply: Message, added: Message[]): boolean {
   return calls.length === results.length && results.every(block => typeof block.tool_use_id === 'string' && pending.delete(block.tool_use_id))
 }
 
-// Agents can publish the assistant reply one row at a time. Pair its
-// tool calls with this continuation before attaching it to the saved request.
-export function workerContinuation(before: Body | undefined, rows: (Block[] | undefined)[], request: Body): Body | undefined {
-  const added = request.messages ?? []
-  if (!before?.messages?.length || rows.includes(undefined) || added[0]?.role !== 'user' ||
-      added.some(message => message.role !== 'user' && message.role !== 'system')) return undefined
-
+// Claude can publish a single reply in several rows. A partial reply or a
+// different set of tool calls cannot stand in for the host transcript.
+export function matchingReply(rows: (Block[] | undefined)[], added: Message[]): Message | undefined {
+  if (rows.includes(undefined) || added[0]?.role !== 'user') return undefined
   const reply = { role: 'assistant', content: rows.flatMap(row => row ?? []) }
-  if (!reply.content.length || !toolResultsMatch(reply, added)) return undefined
-  return wholeRequest(before, request, reply)
+  return reply.content.length && toolResultsMatch(reply, added) ? reply : undefined
+}
+
+function containsImage(block: Block): boolean {
+  return block.type === 'image' || (block.type === 'tool_result' && Array.isArray(block.content) && block.content.some(containsImage))
+}
+
+function textOnlyBlock(block: Block): Block {
+  if (block.type === 'image') return { type: 'text', text: '[Image omitted because this model cannot read images.]' }
+  if (block.type === 'tool_result' && Array.isArray(block.content)) return { ...block, content: block.content.map(textOnlyBlock) }
+  return block
+}
+
+// Only adapt the outgoing copy. A later switch to a vision model needs the originals.
+export function textOnlyMessages(messages: Message[] | undefined): Message[] | undefined {
+  return messages?.map(message => {
+    if (message.role !== 'user' || !Array.isArray(message.content) || !message.content.some(containsImage)) return message
+    return { ...message, content: message.content.map(textOnlyBlock) }
+  })
 }
 
 export function toOllamaBody(body: Body, model: string, thinking?: Thinking): string {
@@ -116,18 +136,19 @@ export function toOllamaBody(body: Body, model: string, thinking?: Thinking): st
 // Claude rejects unsigned thinking and empty assistant turns in the history.
 // Return undefined when the original request can pass through unchanged.
 export function withoutUnsignedThinking(body: Body): string | undefined {
-  let isChanged = false
-  const messages = body.messages?.flatMap(message => {
+  const unsigned = (block: Block) => block.type === 'thinking' && !block.signature
+  if (!body.messages?.some(message => message.role === 'assistant' &&
+    Array.isArray(message.content) && message.content.some(unsigned))) return
+  const messages = body.messages.flatMap(message => {
     if (message.role !== 'assistant' || typeof message.content === 'string') {
       return [message]
     }
-    const content = message.content.filter(block => !(block.type === 'thinking' && !block.signature))
+    const content = message.content.filter(block => !unsigned(block))
     if (content.length === message.content.length) return [message]
-    isChanged = true
     return content.length ? [{ ...message, content }] : []
   })
 
-  return isChanged ? JSON.stringify({ ...body, messages }) : undefined
+  return JSON.stringify({ ...body, messages })
 }
 
 export function shortName(model: string): string {

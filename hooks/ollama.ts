@@ -1,7 +1,7 @@
 import type { EngineInterface, HttpInit, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking } from '../types'
-import { connectionAddress, parseShow, shortName, toOllamaBody } from './route'
-import { CLOUD_CATALOG, cloudModels, isChatModel, isCloudModel, mergeModels } from './catalog'
+import { connectionAddress, parseShow, shortName, textOnlyMessages, toOllamaBody, type Show } from './route'
+import { CLOUD_CATALOG, isChatModel, isCloudModel, mergeModels, tagModels } from './catalog'
 
 export type Connection = Readonly<{ base: string; key: string }>
 const CONNECTION_KEY = 'connection-v1'
@@ -11,7 +11,7 @@ export class OllamaRequestError extends Error {
 }
 
 export class OllamaConnectionError extends Error {
-  constructor(readonly endpoint: string) {
+  constructor(endpoint: string) {
     const host = new URL(endpoint).host
     super(endpoint === 'https://ollama.com'
       ? `Can't reach ${host}. Check your internet connection and try again.`
@@ -43,65 +43,50 @@ function headers(connection: Connection): Record<string, string> {
   }
 }
 
-async function readModel($: EngineInterface, connection: Connection, name: string): Promise<OllamaModel | undefined> {
+export async function showModel($: EngineInterface, connection: Connection, name: string): Promise<OllamaModel> {
   const model = connection.base === 'https://ollama.com' ? shortName(name) : name
   const response = await $.http.fetch(`${connection.base}/api/show`, {
     method: 'POST', headers: headers(connection), body: JSON.stringify({ model }),
   }).catch(() => { throw new OllamaConnectionError(connection.base) })
-  if (!response.ok) throw new OllamaRequestError('Ollama could not load this model.', response)
-  const shown = JSON.parse(response.text) as { capabilities?: string[]; remote_host?: string }
-  if (!Array.isArray(shown.capabilities)) throw new Error('Ollama returned invalid model capabilities.')
-  if (!isChatModel(shown.capabilities)) return undefined
-  const parsed = parseShow(response.text)
+  if (!response.ok) throw new OllamaRequestError(response.status === 404
+    ? 'Ollama could not find this model. Check the name or choose another model.'
+    : `Ollama could not load this model (HTTP ${response.status}).`, response)
+  let shown: Show
+  try { shown = JSON.parse(response.text) }
+  catch { throw new Error('Ollama returned invalid model capabilities.') }
+  if (!Array.isArray(shown?.capabilities)) throw new Error('Ollama returned invalid model capabilities.')
+  if (!isChatModel(shown.capabilities)) throw new Error('Choose an Ollama chat model that supports tools.')
+  const parsed = parseShow(shown)
   const cloud = connection.base === 'https://ollama.com' || isCloudModel(name, shown.remote_host)
-  return { name, ...parsed, contextLength: cloud ? parsed.contextLength : parsed.parameterContext ?? 0, maximumContext: parsed.contextLength || undefined, isCloud: cloud, isDecision: false }
+  return { name, ...parsed, contextLength: cloud ? parsed.contextLength : parsed.parameterContext ?? 0, maximumContext: parsed.contextLength || undefined, isCloud: cloud }
 }
 
-export async function showModel($: EngineInterface, connection: Connection, name: string): Promise<OllamaModel> {
-  const model = await readModel($, connection, name)
-  if (!model) throw new Error('Choose an Ollama chat model that supports tools.')
-  return model
-}
+export type Discovery = { models: OllamaModel[]; complete: boolean; connectionIssue?: string }
 
-export type Discovery = { models: OllamaModel[]; complete: boolean; connected: boolean; connectionIssue?: string }
+// Only a live response from the configured endpoint confirms connectivity.
+async function readTags($: EngineInterface, connection: Connection): Promise<
+  { models: OllamaModel[] } | { connectionIssue: string }
+> {
+  const response = await $.http.fetch(`${connection.base}/api/tags`, { headers: headers(connection) }).catch(() => undefined)
+  try {
+    if (response?.ok) return { models: tagModels(response.text, connection.base === 'https://ollama.com') }
+  } catch { /* A malformed response cannot confirm a working endpoint. */ }
+  const connectionIssue = !response ? new OllamaConnectionError(connection.base).message
+    : response.status === 401 || response.status === 403 ? 'Ollama refused access to the model list. Check your Ollama sign-in.'
+    : 'Could not read the Ollama model list. Check the address in Settings → Advanced.'
+  return { connectionIssue }
+}
 
 export async function discoverModels($: EngineInterface, connection: Connection): Promise<Discovery> {
-  const direct = connection.base === 'https://ollama.com'
-  const catalog = direct ? undefined : $.http.fetch(CLOUD_CATALOG)
-    .then(response => response.ok ? cloudModels(response.text) : undefined).catch(() => undefined)
-  const response = await $.http.fetch(`${connection.base}/api/tags`, { headers: headers(connection) }).catch(() => undefined)
-  let cloud = catalog ? await catalog : undefined
-  let local: string[] = []
-  let connected = false
-  try {
-    if (response?.ok) {
-      const result = JSON.parse(response.text) as { models?: { name?: string }[] }
-      if (!Array.isArray(result.models) || result.models.some(model => !model || typeof model.name !== 'string' || !model.name.trim())) throw new Error('Invalid model list')
-      if (direct) cloud = cloudModels(response.text)
-      else local = result.models.map(model => model.name!)
-      connected = true
-    }
-  } catch { /* A partial catalog can add models, but must not remove any. */ }
-  if (!connected) {
-    const connectionIssue = !response ? new OllamaConnectionError(connection.base).message
-      : response.status === 401 || response.status === 403 ? 'Ollama refused access to the model list. Check your Ollama sign-in.'
-      : 'Could not read the Ollama model list. Check the address in Settings → Advanced.'
-    return { models: cloud ?? [], complete: false, connected: false, connectionIssue }
-  }
-  let complete = cloud !== undefined
-  cloud ??= []
-  const names = [...new Set([...local, ...cloud.map(model => model.name)])]
-  const models: OllamaModel[] = []
-  // Limit concurrent discovery requests; never pull or download a model here.
-  for (let index = 0; index < names.length; index += 4) {
-    const batch = await Promise.all(names.slice(index, index + 4).map(name => readModel($, connection, name).catch(() => {
-      // Public cloud rows remain valid when the daemon cannot show them yet.
-      if (!cloud.some(model => model.name === name)) complete = false
-      return undefined
-    })))
-    models.push(...batch.filter((model): model is OllamaModel => model !== undefined))
-  }
-  return { models: mergeModels(models, cloud), complete, connected }
+  const [tags, catalog] = await Promise.all([
+    readTags($, connection),
+    connection.base === 'https://ollama.com' ? undefined : $.http.fetch(CLOUD_CATALOG)
+      .then(response => response.ok ? tagModels(response.text, true) : undefined).catch(() => undefined),
+  ])
+  if ('connectionIssue' in tags) return { models: catalog ?? [], complete: false, ...tags }
+  // Details are loaded only for the selected model. A public cloud entry
+  // carries its advertised context even when it also appears in local tags.
+  return { models: mergeModels(catalog ?? [], tags.models), complete: catalog !== undefined || connection.base === 'https://ollama.com' }
 }
 
 export async function prepareRequest(
@@ -110,21 +95,23 @@ export async function prepareRequest(
   model: string,
   effort: Thinking | undefined,
   connection: Connection,
-): Promise<{ url: string; init: HttpInit; effectiveEffort?: Thinking }> {
+  known?: OllamaModel,
+): Promise<{ url: string; init: HttpInit; capabilities: OllamaModel }> {
   if (!model.trim()) throw new Error('Choose an Ollama model.')
-  const capabilities = await showModel($, connection, model)
+  const capabilities = known ?? await showModel($, connection, model)
   // Omit an unsupported override so Ollama resolves its own model default.
   const supportedEffort = effort !== undefined && capabilities.efforts.includes(effort) ? effort : undefined
   // Ollama gives an explicit thinking switch precedence over named effort.
   // Clear Claude's switch in this copy; the original remains intact for native requests.
   const request = {
     ...body,
+    messages: capabilities.vision ? body.messages : textOnlyMessages(body.messages),
     thinking: undefined,
     output_config: supportedEffort && !['on', 'off'].includes(supportedEffort) ? { effort: supportedEffort } : undefined,
   }
   return {
     url: `${connection.base}/v1/messages`,
-    effectiveEffort: supportedEffort ?? capabilities.defaultEffort,
+    capabilities,
     init: {
       method: 'POST',
       headers: { ...headers(connection), 'anthropic-version': '2023-06-01' },

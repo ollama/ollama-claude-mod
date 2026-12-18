@@ -1,17 +1,20 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
-import type { ModelWindow } from '../types'
-import { getConnection, runningContext, showModel } from './ollama'
+import type { ModelWindow, OllamaModel, SavedPreferences } from '../types'
+import { getConnection, OllamaConnectionError, OllamaRequestError, runningContext, showModel } from './ollama'
 import type { Connection } from './ollama'
-import { readCachedModels } from './discovery'
-import { getPreferences, readView, updateView } from './runtime'
+import { cachedModels } from './discovery'
+import { route } from './settings'
+import { getChat, updateView } from './runtime'
+import { isCloudModel, mergeModels } from './catalog'
 
 type Owner = { previous?: string; written?: string }
 const ownerState = atom({ plugin: 'ollama', key: 'windowOwner' } as const, {} as Owner, { shape: 'context-owner-v1' })
 const active = new Map<object, number>()
 const released = new WeakSet<object>()
 const saves = new Map<string, Promise<unknown>>()
-let configured: number | undefined
+// Only Full needs an Ollama limit while idle. Workers contribute through active.
+let configured: ModelWindow | undefined
 let previous: string | undefined
 let written: string | undefined
 let owns = false
@@ -27,57 +30,50 @@ function overrideKey(connection: Connection, model: string): string {
   return `context-override-v1:${encodeURIComponent(JSON.stringify([connection.base, model]))}`
 }
 
-async function readDesktopContext($: EngineInterface, connection: Connection): Promise<number | undefined> {
-  const url = new URL(connection.base)
-  if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return
-  const result = await $.process.run(['node', `${$.plugin.root}/scripts/desktop-context.mjs`, connection.base], { timeoutMs: 4000 })
-  const text = result.stdout.trim()
-  if (result.exitCode !== 0 || result.isStdoutTruncated || !/^\d+$/.test(text)) return
-  const size = Number(text)
-  return positive(size) ? size : undefined
-}
+type WindowLookup = { window: ModelWindow; info?: OllamaModel | Error }
 
-export async function readModelWindow($: EngineInterface, connection: Connection, model: string, includeDesktopDefault = false): Promise<ModelWindow> {
-  if (!model) return { model, endpoint: connection.base, source: 'unknown' }
-  const [metadata, allocation, saved] = await Promise.all([
-    showModel($, connection, model).catch(async () => (await readCachedModels($, connection)).find(item => item.name === model)),
-    connection.base === 'https://ollama.com' ? undefined : runningContext($, connection, model).catch(() => undefined),
-    $.store.get(overrideKey(connection, model)).catch(() => undefined),
+export async function lookupWindow($: EngineInterface, connection: Connection, model: string, requested?: number | null): Promise<WindowLookup> {
+  if (!model) return { window: { model, endpoint: connection.base } }
+  const [info, allocation, saved] = await Promise.all([
+    showModel($, connection, model).catch(error => error instanceof Error ? error : new Error('Model lookup failed.')),
+    connection.base === 'https://ollama.com' || isCloudModel(model) ? undefined : runningContext($, connection, model).catch(() => undefined),
+    requested === undefined ? $.store.get(overrideKey(connection, model)).catch(() => undefined) : requested,
   ])
+  // Cached metadata is useful for display but cannot authorize a request.
+  const metadata = info instanceof Error ? cachedModels(connection.base).find(item => item.name === model) : info
   const maximum = positive(metadata?.maximumContext) ? metadata.maximumContext : metadata?.isCloud && positive(metadata.contextLength) ? metadata.contextLength : undefined
   const declared = metadata?.isCloud ? maximum : metadata?.parameterContext
   const detected = !metadata?.isCloud && positive(allocation) ? allocation : declared
   const capacity = detected && maximum ? Math.min(detected, maximum) : detected
-  // The app preference identifies the default in the picker. An actual
-  // allocation or model parameter determines the local runtime capacity.
-  const inherited = declared ?? (includeDesktopDefault && metadata?.isCloud === false
-    ? await readDesktopContext($, connection).catch(() => undefined) : undefined)
-  const defaultContext = inherited && maximum ? Math.min(inherited, maximum) : inherited
+  const defaultContext = declared && maximum ? Math.min(declared, maximum) : declared
   const override = positive(saved) && (!maximum || saved <= maximum) ? saved : undefined
   const result: ModelWindow = {
-    model, endpoint: connection.base, source: 'unknown',
+    model, endpoint: connection.base,
     ...(maximum ? { maximum } : {}), ...(capacity ? { detected: capacity } : {}), ...(defaultContext ? { defaultContext } : {}),
   }
-  if (override) return { ...result, override, effective: capacity ? Math.min(override, capacity) : override, source: 'manual' }
-  if (capacity) return { ...result, effective: capacity, source: metadata?.isCloud ? 'cloud' : positive(allocation) ? 'running' : 'parameters' }
-  return result
+  const window: ModelWindow = override
+    ? { ...result, override, effective: capacity ? Math.min(override, capacity) : override }
+    : capacity ? { ...result, effective: capacity }
+    : result
+  return { window, info }
 }
 
 async function writeModelWindow($: EngineInterface, connection: Connection, model: string, value: string): Promise<ModelWindow> {
   if (!model) throw new Error('Choose an Ollama model first.')
   const text = value.trim()
-  if (!text || text.toLowerCase() === 'auto') await $.store.delete(overrideKey(connection, model))
+  const limit = !text || text.toLowerCase() === 'auto' ? null : /^\d+$/.test(text) ? Number(text) : 0
+  if (limit !== null && !positive(limit)) throw new Error('Context must be a positive whole number of tokens, or auto.')
+  // Resolve the proposed override against a single current allocation. The
+  // same result is used for validation, display and the runtime limit.
+  const { window } = await lookupWindow($, connection, model, limit)
+  if (limit === null) await $.store.delete(overrideKey(connection, model))
   else {
-    const number = /^\d+$/.test(text) ? Number(text) : 0
-    if (!positive(number)) throw new Error('Context must be a positive whole number of tokens, or auto.')
-    const current = await readModelWindow($, connection, model)
-    if (current.maximum && number > current.maximum) throw new Error(`Context cannot exceed the model maximum of ${current.maximum} tokens.`)
-    if (current.detected && number > current.detected) throw new Error(`Context cannot exceed the reported capacity of ${current.detected} tokens. Change the Ollama allocation first.`)
-    await $.store.set(overrideKey(connection, model), number)
+    if (window.maximum && limit > window.maximum) throw new Error(`Context cannot exceed the model maximum of ${window.maximum} tokens.`)
+    if (window.detected && limit > window.detected) throw new Error(`Context cannot exceed the reported capacity of ${window.detected} tokens. Change the Ollama allocation first.`)
+    await $.store.set(overrideKey(connection, model), limit)
   }
-  return readModelWindow($, connection, model)
+  return window
 }
-
 
 export async function saveModelWindow($: EngineInterface, connection: Connection, model: string, value: string): Promise<ModelWindow> {
   const key = overrideKey(connection, model)
@@ -108,7 +104,8 @@ async function apply($: EngineInterface): Promise<void> {
   }
   if (!owns) previous = current
   const disabled = /^(1|true|yes|on)$/i.test(await $.env.get('DISABLE_COMPACT') ?? '')
-  const limits = disabled ? [] : [...active.values(), ...(configured ? [configured] : [])]
+  const limits = disabled ? [] : [...active.values()]
+  if (!disabled && configured?.effective) limits.push(configured.effective)
   const baseline = previous === undefined ? undefined : Number(previous)
   if (limits.length && positive(baseline)) limits.push(baseline)
   const target = limits.length ? String(Math.min(...limits)) : previous
@@ -132,29 +129,66 @@ function sync($: EngineInterface): Promise<void> {
   return operation
 }
 
-export async function captureWindow($: EngineInterface, run: object, connection: Connection, model: string): Promise<void> {
+export async function captureWindow($: EngineInterface, run: { worker?: boolean }, connection: Connection, model: string): Promise<OllamaModel | Error | undefined> {
   const captured = generation
-  const limit = await readModelWindow($, connection, model)
+  const version = revision
+  const { window, info } = await lookupWindow($, connection, model)
   if (captured !== generation || released.has(run)) return
-  if (limit.effective) active.set(run, limit.effective)
+  // A new allocation supersedes the startup value for this selection. Runs
+  // already in progress keep their own captured limits until they finish.
+  if (version === revision && configured && !run.worker) configured = window
+  if (window.effective) active.set(run, window.effective)
   await sync($)
+  return info
 }
 export async function releaseWindow($: EngineInterface, run: object): Promise<void> {
   released.add(run)
   active.delete(run)
   await sync($)
 }
-export async function refreshConfiguredWindow($: EngineInterface): Promise<ModelWindow | undefined> {
+
+type WindowOptions = {
+  owner?: string
+  preferences?: SavedPreferences
+  connection?: Connection
+  inspect?: boolean
+  prepared?: WindowLookup
+}
+
+export async function refreshConfiguredWindow($: EngineInterface, options: WindowOptions = {}): Promise<ModelWindow | undefined> {
   const version = ++revision
-  const owner = await $.session.id()
-  const [preferences, connection, view] = await Promise.all([getPreferences($), getConnection($), readView($).catch(() => undefined)])
-  const window = await readModelWindow($, connection, preferences.model, view?.settingsOpen && view.openMenu?.key === 'advanced')
-  if (version !== revision || owner !== await $.session.id()) return window
-  configured = preferences.enabled ? window.effective : undefined
-  try {
-    await updateView($, current => current.owner === owner && version === revision ? { ...current, modelWindow: window } : current)
-  } finally {
+  const owner = options.owner ?? await $.session.id()
+  const { main, model } = route(options.preferences ?? (await getChat($)).preferences)
+  if (version !== revision || owner !== await $.session.id()) return
+  if (!main && configured) {
+    configured = undefined
     await sync($)
+  }
+  const { prepared } = options
+  if (!main && !options.inspect && !prepared) return
+  const connection = options.connection ?? await getConnection($)
+  if (prepared && (prepared.window.endpoint !== connection.base || prepared.window.model !== model)) return
+  const { window, info } = prepared ?? await lookupWindow($, connection, model)
+  if (version !== revision || owner !== await $.session.id()) return window
+  const live = info instanceof Error ? undefined : info
+  const failure = info instanceof OllamaConnectionError ? info : undefined
+  if (main) configured = window
+  try {
+    await updateView($, current => {
+      if (current.owner !== owner || current.endpoint !== connection.base || version !== revision) return current
+      const state = { ...current, modelWindow: window, notice: prepared ? '' : current.notice }
+      if (failure) return { ...state, connectionIssue: failure.message }
+      if (info instanceof OllamaRequestError && info.response.status === 404) {
+        return { ...state, models: current.models.filter(row => row.name !== window.model) }
+      }
+      if (!live) return state
+      const models = mergeModels([live], current.models)
+      // A working model does not necessarily grant access to the model list.
+      if (current.connectionIssue && current.connectionIssue !== new OllamaConnectionError(connection.base).message) return { ...state, models }
+      return { ...state, models, connectionIssue: undefined }
+    })
+  } finally {
+    if (main) await sync($)
   }
   return window
 }
@@ -165,13 +199,6 @@ export async function resetWindows($: EngineInterface, recover = false): Promise
   configured = undefined
   active.clear()
   await queue
-  if (recover && !owns) {
-    const record = await read($, ownerState)
-    if (record?.written && record.written === await $.env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS')) {
-      previous = record.previous
-      written = record.written
-      owns = true
-    }
-  }
+  if (recover && !owns) initialized = false
   await sync($)
 }

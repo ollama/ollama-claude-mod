@@ -2,8 +2,6 @@ import type { OllamaModel } from '../types'
 
 export const CLOUD_CATALOG = 'https://ollama.com/api/tags'
 
-export type PickerRow = { model: string; label: string; description: string }
-
 const families: Record<string, string> = { clef: 'clef', deepseek: 'DeepSeek', glm: 'GLM', 'gpt-oss': 'GPT-OSS', mimo: 'MiMo', minimax: 'MiniMax' }
 
 export function displayName(model: string, showLatest = false): string {
@@ -17,7 +15,6 @@ export function displayName(model: string, showLatest = false): string {
   const name = [...(family ? [families[family]] : []), ...words].join(' ')
   return tag === 'latest' && !showLatest ? name : `${name} (${tag})`
 }
-
 
 export function isChatModel(capabilities: unknown): boolean {
   return Array.isArray(capabilities) && capabilities.includes('tools') && !capabilities.includes('decision')
@@ -35,7 +32,7 @@ export function canonicalModel(name: string): string {
 
 export function modelLabel(model: Pick<OllamaModel, 'name' | 'isCloud'>): string {
   const label = displayName(model.name, model.name.endsWith(':latest-cloud'))
-  return `${label}${model.isCloud ? ' · Cloud' : ''}${recommendation(model.name) < 2 ? ' · Recommended' : ''}`
+  return model.isCloud ? `${label} Cloud` : label
 }
 
 function recommendation(name: string): number {
@@ -45,39 +42,39 @@ function recommendation(name: string): number {
   return 2
 }
 
-export function compareModels(a: { name: string }, b: { name: string }): number {
+function compareModels(a: { name: string }, b: { name: string }): number {
   return recommendation(a.name) - recommendation(b.name) || a.name.localeCompare(b.name)
 }
 
-export function modelChoices<T extends Pick<OllamaModel, 'name' | 'isCloud' | 'isDecision'>>(models: T[], selected?: string | readonly string[]): T[] {
-  const selectedNames = new Set(typeof selected === 'string' ? [selected] : selected)
-  const groups = new Map<string, T[]>()
+export function modelChoices<T extends Pick<OllamaModel, 'name' | 'isCloud'>>(models: T[], selected?: string): T[] {
+  const choices = new Map<string, T>()
   for (const model of models) {
-    if (model.isDecision) continue
     const key = `${model.isCloud}:${canonicalModel(model.name)}`
-    groups.set(key, [...(groups.get(key) ?? []), model])
+    const previous = choices.get(key)
+    // Keep the selected spelling. Otherwise prefer the bare name over :latest.
+    if (!previous || model.name === selected || (previous.name !== selected && model.name.length < previous.name.length)) {
+      choices.set(key, model)
+    }
   }
-  return [...groups.values()].flatMap(group => {
-    const retained = group.filter(model => selectedNames.has(model.name))
-    return retained.length ? retained : [group.reduce((a, b) => a.name.length <= b.name.length ? a : b)]
-  }).sort(compareModels)
+  return [...choices.values()].sort(compareModels)
 }
 
-export function modelRow(model: Pick<OllamaModel, 'name' | 'isCloud'>): PickerRow {
-  return { model: model.name, label: `Ollama · ${modelLabel(model)}`, description: model.isCloud ? 'Ollama Cloud' : 'Local Ollama' }
-}
-
-export function cloudModels(text: string): OllamaModel[] {
-  const data = JSON.parse(text) as { models?: { name?: string; capabilities?: string[]; details?: { context_length?: number } }[] }
-  if (!Array.isArray(data.models) || data.models.some(model => !model || typeof model.name !== 'string' || !model.name.trim() || !Array.isArray(model.capabilities))) throw new Error('Ollama returned an invalid cloud model list.')
-  return data.models.flatMap(model => {
-    if (!model.name?.trim() || !isChatModel(model.capabilities)) return []
-    const name = isCloudModel(model.name) ? model.name : `${model.name}${model.name.includes(':') ? '-cloud' : ':cloud'}`
-    const length = model.details?.context_length
-    return [{ name, isCloud: true, isDecision: false, contextLength: Number.isSafeInteger(length) && length! > 0 ? length! : 0, efforts: [] }]
+// A local daemon may list only names. The hosted catalog also supplies
+// capabilities, so it can exclude non-chat models before selection.
+export function tagModels(text: string, cloud: boolean): OllamaModel[] {
+  type Tag = { name: string; capabilities?: string[]; remote_host?: string; details?: { context_length?: number } }
+  const { models } = JSON.parse(text) as { models?: Tag[] }
+  if (!Array.isArray(models) || models.some(row => !row || typeof row.name !== 'string' || !row.name.trim() ||
+      ((cloud || row.capabilities !== undefined) && !Array.isArray(row.capabilities)))) throw new Error('Ollama returned an invalid model list.')
+  return models.flatMap(row => {
+    if (row.capabilities && !isChatModel(row.capabilities)) return []
+    const name = cloud && !isCloudModel(row.name) ? row.name + (row.name.includes(':') ? '-cloud' : ':cloud') : row.name
+    const isCloud = cloud || isCloudModel(name, row.remote_host)
+    const length = row.details?.context_length
+    return [{ name, isCloud, contextLength: isCloud && Number.isSafeInteger(length) && length! > 0 ? length! : 0, efforts: [] }]
   })
 }
 
-export function mergeModels(local: OllamaModel[], cloud: OllamaModel[]): OllamaModel[] {
-  return [...new Map([...cloud, ...local].map(model => [model.name, model])).values()].sort((a, b) => a.name.localeCompare(b.name))
+export function mergeModels(preferred: OllamaModel[], fallback: OllamaModel[]): OllamaModel[] {
+  return [...new Map([...fallback, ...preferred].map(model => [model.name, model])).values()].sort((a, b) => a.name.localeCompare(b.name))
 }

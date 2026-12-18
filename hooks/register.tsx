@@ -1,88 +1,113 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { loadPreferences, savePreferences } from './settings'
-import type { Preferences } from './settings'
-import { getConnection, saveConnection } from './ollama'
-import { loadModels, syncNativePicker } from './discovery'
-import { copyChatPreferences, getPreferences, notice, preferenceOwner, readView, rememberClear, updateView } from './runtime'
+import { route } from './settings'
+import type { OllamaModel, Preferences, ViewState } from '../types'
+import { getConnection, OllamaConnectionError, saveConnection, showModel } from './ollama'
+import { cachedModels, loadModels } from './discovery'
+import { atEndpoint, endChat, getChat, notice, prepareBranch, readView, saveChat, updateView } from './runtime'
 import { modeLabels, renderUI } from './ui'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, recordWorkerResponse } from './execution'
-import { isCurrentMainSwitch, modelSwitched, refreshModelCatalog } from './models'
-import { refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
-import { composeRoutingContext, submitRoutingContext, refreshQueuedRoutingContext } from './context'
-import { clearFinishedAgents, readActivity, resetActivity, toggleActivity } from './activity'
-import { readAppearance, refreshAppearance } from './appearance'
-import { stopPulse } from './activity-view'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
+import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress } from './route'
-
-const SHOW_RESPONSE_SPEED = 'show-response-speed'
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : 'Could not save this change. Try again.'
 }
 
 let refreshVersion = 0
-let preferenceRevision = 0
+let selectionVersion = 0
 let refreshedSession = ''
 
-async function refresh($: EngineInterface, requested = false, ifStale = false): Promise<void> {
-  const version = ++refreshVersion
-  const revision = preferenceRevision
+async function desktopSession($: EngineInterface): Promise<boolean> {
+  return await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop' || (await $.session.surfaces()).includes('desktop')
+}
+
+// A model confirmed by /api/show can be missing from /api/tags.
+function pickerRows(current: ViewState, models: OllamaModel[]): OllamaModel[] {
+  const { modelWindow, preferences, endpoint } = current
+  const { model } = route(preferences)
+  if (modelWindow?.model !== model || modelWindow.endpoint !== endpoint) return models
+  const selected = current.models.find(row => row.name === model)
+  return selected ? [selected, ...models.filter(row => row.name !== selected.name)] : models
+}
+
+async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpoint' = 'session') {
   const owner = await $.session.id()
-  refreshedSession = owner
+  // session.start can dispatch classic.SessionStart inside next().
+  if (reason === 'session' && owner === refreshedSession) return
+  const starting = reason === 'session'
+  const version = ++refreshVersion
+  if (starting) refreshedSession = owner
   try {
-    const preferences = await getPreferences($)
+    if (starting) await getChat($)
     const connection = await getConnection($)
     if (version !== refreshVersion || await $.session.id() !== owner) return
-    await updateView($, current => ({ ...current, ...(revision === preferenceRevision ? { preferences } : {}),
-      ...(current.endpoint !== connection.base ? { connected: false, connectionIssue: undefined, notice: '' } : {}), endpoint: connection.base }))
-    const discovery = await loadModels($, connection, !ifStale)
-    const { models, connected, connectionIssue } = discovery
-    if (version !== refreshVersion || await $.session.id() !== owner) return
-    await updateView($, current => ({ ...current, models, connected, connectionIssue, notice: requested ? '' : current.notice }))
-    if (!ifStale) await refreshConfiguredWindow($).catch(() => undefined)
-    // Publish identity before exposing native rows so an immediate selection
-    // cannot mistake an Ollama model for the native fallback.
-    try {
-      await refreshModelCatalog($, models, discovery.complete)
+    await updateView($, current => {
+      const state = atEndpoint(current, connection.base)
+      if (starting) return { ...state, models: [], notice: '', connectionIssue: undefined, modelWindow: undefined }
+      const cached = cachedModels(connection.base)
+      return cached.length ? { ...state, models: pickerRows(state, cached) } : state
+    })
+    if (!starting) {
+      const { models, connectionIssue } = await loadModels($, connection)
       if (version !== refreshVersion || await $.session.id() !== owner) return
-      await syncNativePicker($, connection, discovery)
-    } catch (error) {
-      if (version === refreshVersion && await $.session.id() === owner) await notice($, message(error))
+      await updateView($, state => state.endpoint !== connection.base ? state :
+        { ...state, models: pickerRows(state, models), connectionIssue, notice: reason === 'endpoint' ? '' : state.notice })
+    }
+    if (reason !== 'picker' && version === refreshVersion) {
+      await refreshConfiguredWindow($, { owner, connection, inspect: reason === 'endpoint',
+        preferences: (await getChat($, 'cached')).preferences })
     }
   } catch (error) {
     if (version !== refreshVersion || await $.session.id() !== owner) return
-    await updateView($, current => ({ ...current, connected: false, connectionIssue: message(error), notice: requested ? '' : current.notice }))
+    await updateView($, current => ({ ...current, connectionIssue: message(error) }))
   }
 }
 
-async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string): Promise<void> {
-  preferenceRevision++
-  const sessionId = owner ?? await $.session.id()
-  const savedOwner = await preferenceOwner($, sessionId)
-  try {
-    const preferences = await savePreferences($, savedOwner, patch)
-    if (await $.session.id() === sessionId) {
-      await updateView($, current => ({ ...current, preferences, notice: '' }))
-      void refreshConfiguredWindow($).catch(() => undefined)
-    }
-  } catch (error) {
-    // A chat save can succeed before publishing its new-chat default fails.
-    // Show what execution will actually read, alongside the save warning.
-    const preferences = await loadPreferences($, savedOwner).catch(() => undefined)
-    if (preferences && await $.session.id() === sessionId) await updateView($, current => ({ ...current, preferences }))
-    throw error
+async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | 'model') {
+  await updateView($, current => ({ ...current, settingsOpen: true, openMenu: view === 'model' ? { key: 'model' } : null }))
+  // Desktop and /ollama model show the list immediately. In terminal settings,
+  // setOpenMenu refreshes it when the user expands Model, before any search.
+  if (view === 'desktop' || view === 'model') void refresh($, 'picker').catch(() => undefined)
+  // Subagents waits until settings open to look up the selected model's effort options.
+  const { owner, preferences, modelWindow, endpoint, route: { mode, model } } = await getChat($, 'cached')
+  if (mode === 'subagent' &&
+      (modelWindow?.model !== model || modelWindow.endpoint !== endpoint)) {
+    void refreshConfiguredWindow($, { owner, preferences, inspect: true }).catch(() => undefined)
   }
 }
 
-async function change<K extends keyof Preferences>($: EngineInterface, field: K, value: Preferences[K], owner: string): Promise<void> {
-  try { await persist($, { [field]: value }, owner) }
-  catch (error) { if (await $.session.id() === owner) await notice($, message(error)) }
+async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string) {
+  const chat = await getChat($, 'cached')
+  const id = chat.owner
+  if (owner !== undefined && owner !== id) return chat
+  const selection = patch.model ? ++selectionVersion : undefined
+  const connection = patch.model ? await getConnection($) : undefined
+  const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
+  if (id !== await $.session.id() || selection && selection !== selectionVersion) return getChat($, 'cached')
+  if (prepared?.info instanceof Error) throw prepared.info
+  const saved = await saveChat($, id, patch, chat.preferences)
+  if (('enabled' in patch || patch.model) && id === await $.session.id()) {
+    const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
+    void refreshConfiguredWindow($, { owner: id, preferences: saved.preferences, connection, prepared, inspect }).catch(() => undefined)
+  }
+  return saved
+}
+
+async function change($: EngineInterface, patch: Partial<Preferences>, owner: string) {
+  try { await persist($, patch, owner) }
+  catch (error) {
+    if (await $.session.id() !== owner) return
+    if (error instanceof OllamaConnectionError) {
+      await updateView($, current => ({ ...current, connectionIssue: error.message, notice: '' }))
+    } else await notice($, message(error))
+  }
 }
 
 async function endpoint($: EngineInterface, value: string): Promise<void> {
   try {
     await saveConnection($, value)
-    await refresh($, true)
+    selectionVersion++
+    await refresh($, 'endpoint')
   } catch (error) { await notice($, message(error)) }
 }
 
@@ -91,11 +116,8 @@ async function contextLimit($: EngineInterface, value: string, owner: string, ba
   try {
     const connection = await getConnection($)
     if (connection.base !== base || await $.session.id() !== owner) return
-    const modelWindow = await saveModelWindow($, connection, model, value)
-    if (await $.session.id() !== owner) return
-    await updateView($, current => current.endpoint === base && current.preferences.model === model
-      ? { ...current, modelWindow, notice: '' } : current)
-    await refreshConfiguredWindow($)
+    const saved = await saveModelWindow($, connection, model, value)
+    if (await $.session.id() === owner) await refreshConfiguredWindow($, { owner, prepared: { window: saved } })
   } catch (error) { if (await $.session.id() === owner) await notice($, message(error)) }
 }
 
@@ -116,11 +138,16 @@ const isLaunched = async ($: EngineInterface) => launched ??= await usesOllamaLa
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
+    await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off]', immediate: true })
     await resetWindows($, true).catch(() => undefined)
+    // Discard obsolete caches without reading or migrating their contents.
+    for (const key of await $.store.keys().catch(() => [])) {
+      if (key.startsWith('request-template-v1:') || key === 'request-template-index-v1' ||
+          /^model-discovery-(?:v1|v2|at-v1):/.test(key)) {
+        await $.store.delete(key).catch(() => undefined)
+      }
+    }
     const started = await next(e)
-    await resetActivity($, await $.session.id()).catch(() => undefined)
-    await refreshAppearance($).catch(() => undefined)
-    await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off | status | uninstall]', immediate: true })
     await refresh($).catch(() => undefined)
     return started
   })
@@ -130,45 +157,20 @@ export const register: Register = on => {
   on('classic.SessionStart', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     const result = await next(e)
-    if (await $.session.id() !== refreshedSession) {
-      await resetActivity($, await $.session.id()).catch(() => undefined)
-      await refreshAppearance($).catch(() => undefined)
-      await refresh($).catch(() => undefined)
-    }
-    return result
-  })
-
-  on('config.describe', { key: 'ollama.modelCatalog' }, async ($, e, next) => {
-    const result = await next(e)
-    return await isLaunched($) ? result : { ...result, isHidden: true }
-  })
-  on('config.set', { key: 'theme' }, async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    const result = await next(e)
-    await refreshAppearance($).catch(() => undefined)
-    return result
-  })
-  on('classic.PostModelSwitch', async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    const owner = e.session_id
-    const result = await next(e)
-    if (!['command', 'picker', 'sdk'].includes(e.source) || !await isCurrentMainSwitch($, e)) return result
-    preferenceRevision++
-    try {
-      const preferences = await modelSwitched($, e)
-      if (preferences && await $.session.id() === owner) await updateView($, current => ({ ...current, preferences, notice: '' }))
-    } catch (error) {
-      const preferences = await getPreferences($).catch(() => undefined)
-      if (await $.session.id() === owner) await updateView($, current => ({ ...current, ...(preferences ? { preferences } : {}), notice: message(error) }))
-    }
-    await refreshConfiguredWindow($).catch(() => undefined)
+    await refresh($)
     return result
   })
 
   on('session.end', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
-    stopPulse()
-    if (e.reason === 'clear') rememberClear(e.sessionId)
+    selectionVersion++
+    if (refreshedSession === e.sessionId) {
+      refreshedSession = ''
+      refreshVersion++
+    }
+    if (e.reason === 'clear') await prepareBranch($, e.sessionId, true).catch(() => undefined)
+    endChat(e.sessionId)
+    forgetChat(e.sessionId)
     await resetWindows($).catch(() => undefined)
     return next(e)
   })
@@ -176,151 +178,87 @@ export const register: Register = on => {
   on('command.run', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     if (!['clear', 'new', 'reset', 'branch', 'resume'].includes(e.command)) return next(e)
-    preferenceRevision++
-    refreshVersion++
-    const before = await $.session.id()
-    const result = await next(e)
+    const finish = e.command === 'resume' ? undefined : await prepareBranch($, await $.session.id())
     try {
-      const after = await $.session.id()
-      await resetActivity($, after).catch(() => undefined)
-      if (after !== before && e.command !== 'resume') await copyChatPreferences($, before, after)
-      const preferences = await getPreferences($)
-      await updateView($, current => ({ ...current, preferences, notice: '' }))
-      if (after !== refreshedSession) await refresh($)
-    } catch (error) { await notice($, message(error)).catch(() => undefined) }
-    return result
-  })
-
-  on('command.run', { command: 'model' }, async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    if (!e.args.trim()) await refresh($, false, true).catch(() => undefined)
-    return next(e)
+      const result = await next(e)
+      await refresh($)
+      return result
+    } finally { finish?.() }
   })
 
   on('command.run', { command: 'ollama' }, async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     try {
       const [command, ...rest] = e.args.trim().split(/\s+/)
-      if (command === 'uninstall') {
-        const scope = rest[0] ?? 'user'
-        if (rest.length > 1 || !['user', 'project', 'local'].includes(scope)) throw new Error('Use /ollama uninstall [user|project|local].')
-        if (e.origin.kind !== 'composer' || await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') {
-          return { text: `Open Claude Code in your terminal and enter /ollama uninstall${rest.length ? ' ' + scope : ''}.`, isTextDisplayOnly: true }
-        }
-        const result = await $.process.run(['node', `${$.plugin.root}/scripts/model-picker.mjs`, 'uninstall', scope], { timeoutMs: 60000 })
-        if (result.exitCode !== 0) throw new Error(result.stderr.trim() || 'Could not finish uninstalling Ollama. Try /ollama uninstall again.')
-        return { text: result.stdout.trim(), isTextDisplayOnly: true }
-      }
       if (!command || (command === 'model' && !rest.length)) {
-        const openMenu = command === 'model' ? { key: 'model' as const } : null
-        await updateView($, current => ({ ...current, settingsOpen: true, openMenu }))
-        if (openMenu) void refresh($, false, true).catch(() => undefined)
+        await openSettings($, await desktopSession($) ? 'desktop' : command === 'model' ? 'model' : 'settings')
         return {}
       }
-      if (command === 'model') await persist($, { model: rest.join(' ') })
-      else if (command === 'off' || command === 'never') await persist($, { enabled: false })
-      else if (command === 'full' || command === 'subagent') {
-        if (rest.length) throw new Error('Choose a model with /ollama model MODEL. Use /ollama full or /ollama subagent to switch modes.')
-        await persist($, { mode: command, enabled: true })
-      } else if (command !== 'status') return { text: 'Use /ollama model [MODEL], /ollama full, /ollama subagent, /ollama off, /ollama status, or /ollama uninstall.', isTextDisplayOnly: true }
-      if (command !== 'status' && await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') {
-        return {}
-      }
-      const preferences = await getPreferences($)
-      if (command === 'model') return { text: `Ollama model · ${preferences.model}`, isTextDisplayOnly: true }
-      if (!preferences.enabled) return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
-      return { text: `Ollama · ${modeLabels[preferences.mode]} · ${preferences.model}`, isTextDisplayOnly: true }
+      let saved
+      if (command === 'model') saved = await persist($, { model: rest.join(' ') })
+      else if (!rest.length && command === 'off') saved = await persist($, { enabled: false })
+      else if (!rest.length && (command === 'full' || command === 'subagent')) {
+        saved = await persist($, { mode: command, enabled: true })
+      } else throw new Error('Use /ollama model [MODEL], /ollama full, /ollama subagent, or /ollama off.')
+      if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') return {}
+      const { mode, model } = saved.route
+      if (command === 'model') return { text: `Ollama model · ${model}`, isTextDisplayOnly: true }
+      if (mode === 'off') return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
+      return { text: `Ollama · ${modeLabels[mode]} · ${model}`, isTextDisplayOnly: true }
     } catch (error) { return { text: message(error), isTextDisplayOnly: true, exitCode: 1 } }
   })
 
-  on('prompt.compose', async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    return composeRoutingContext($, e, next)
-  })
   on('prompt.submit', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
-    const owner = await $.session.id()
-    if (owner !== refreshedSession) await refresh($).catch(() => undefined)
-    const userMessage = !e.isMeta && !e.command && (['composer', 'bridge', 'sdk'].includes(e.origin.kind) || e.origin.kind === 'plugin' && e.origin.asUser)
-    const view = userMessage ? await readView($).catch(() => undefined) : undefined
-    const result = await submitRoutingContext($, e, next)
-    if (result.drop === undefined && userMessage) {
-      await clearFinishedAgents($, owner)
-      if (view?.owner === owner && view.openMenu?.key === 'compact-mode') {
-        await updateView($, current => current.owner === owner && current.openMenu?.key === 'compact-mode'
-          ? { ...current, openMenu: null } : current).catch(() => undefined)
-      }
+    if (e.isMeta || e.command || !(['composer', 'bridge', 'sdk'].includes(e.origin.kind) || e.origin.kind === 'plugin' && e.origin.asUser)) return next(e)
+    const chat = await getChat($)
+    const { main } = chat.route
+    // Validate new uploads before the host merges them with earlier images.
+    if (main && e.attachments?.some(item => item.type === 'image')) {
+      const model = await getConnection($).then(connection => showModel($, connection, main)).catch(() => undefined)
+      if (model?.vision === false) return { drop: 'Choose a model with vision support to send an image.' }
+    }
+    const result = await next(e)
+    if (result.drop === undefined && chat.openMenu?.key === 'compact-mode') {
+      await updateView($, current => current.owner === chat.owner && current.openMenu?.key === 'compact-mode'
+        ? { ...current, openMenu: null } : current).catch(() => undefined)
     }
     return result
   })
-  on('session.append', { door: 'hook-context' }, async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    return refreshQueuedRoutingContext($, e, next)
-  })
-  // Only records replies for workers this activation routed through Ollama.
-  on('session.append', { door: 'response' }, recordWorkerResponse)
+  on('session.append', { door: 'response' }, recordResponse)
 
-  on('agent.spawn', async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    return executionSpawn($, e, next)
-  })
+  on('agent.spawn', async ($, e, next) => await isLaunched($) ? next(e) : executionSpawn($, e, next))
   on('turn.step', async function* ($, e, next) {
     if (await isLaunched($)) return yield* next(e)
     return yield* executionStep($, e, next)
   })
-  on('turn.complete', async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    return executionComplete($, e, next)
-  })
-  on('session.compact', async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    return executionCompact($, e, next)
-  })
-  on('http.fetch', async ($, e, next) => {
-    if (await isLaunched($)) return next(e)
-    return executionFetch($, e, next)
-  })
+  on('turn.complete', async ($, e, next) => await isLaunched($) ? next(e) : executionComplete($, e, next))
+  on('session.compact', async ($, e, next) => await isLaunched($) ? next(e) : executionCompact($, e, next))
+  on('http.fetch', async ($, e, next) => await isLaunched($) ? next(e) : executionFetch($, e, next))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (await isLaunched($)) return next(e)
-    if (e.props.hasSurvey) {
-      stopPulse(e.requestId)
-      return next(e)
-    }
-    const owner = await $.session.id()
-    const preferences = await getPreferences($).catch(() => undefined)
-    const current = await readView($)
-    const activity = await readActivity($).catch(() => undefined)
-    const appearance = await readAppearance($).catch(() => ({ isDark: true }))
-    const showResponseSpeed = (await $.store.get(SHOW_RESPONSE_SPEED).catch(() => false)) === true
-    const state = { ...current, ...(preferences ? { preferences } : {}), activity, ...appearance, showResponseSpeed }
+    if (e.props.hasSurvey) return next(e)
+    const state = await getChat($, 'cached')
+    const owner = state.owner
     return renderUI($, e, state, {
-      setMode: async value => {
-        try { await persist($, value === 'never' ? { enabled: false } : { enabled: true, mode: value }, owner) }
-        catch (error) { if (await $.session.id() === owner) await notice($, message(error)) }
-      },
-      setModel: value => change($, 'model', value, owner),
-      setEffort: value => change($, state.preferences.mode === 'full' ? 'fullEffort' : 'subagentEffort', value, owner),
-      setShowResponseSpeed: async show => {
-        try {
-          await $.store.set(SHOW_RESPONSE_SPEED, show)
-          $.ui.invalidate('ui.render')
-        } catch (error) { if (await $.session.id() === owner) await notice($, message(error)) }
-      },
+      setMode: value => change($, value === 'never' ? { enabled: false } : { enabled: true, mode: value }, owner),
+      setModel: model => change($, { model }, owner),
+      setEffort: value => change($, { [state.preferences.mode === 'full' ? 'fullEffort' : 'subagentEffort']: value }, owner),
       toggleSettings: async () => {
-        if (await $.session.id() === owner) await updateView($, current => ({ ...current, settingsOpen: !current.settingsOpen, openMenu: null }))
+        if (await $.session.id() !== owner) return
+        if (!state.settingsOpen) return openSettings($, e.surface === 'desktop' ? 'desktop' : 'settings')
+        await updateView($, current => ({ ...current, settingsOpen: false, openMenu: null }))
       },
-      toggleSubagents: () => toggleActivity($, owner),
       setOpenMenu: async openMenu => {
         if (await $.session.id() !== owner) return
         const openingModel = openMenu?.key === 'model' && (await readView($)).openMenu?.key !== 'model'
         await updateView($, current => ({ ...current, openMenu }))
-        if (openingModel) void refresh($, false, true).catch(() => undefined)
-        if (openMenu?.key === 'advanced' && state.connected) await refreshConfiguredWindow($).catch(() => undefined)
+        if (openingModel) void refresh($, 'picker').catch(() => undefined)
+        if (openMenu?.key === 'advanced') await refreshConfiguredWindow($, { owner, inspect: true }).catch(() => undefined)
       },
       setEndpoint: value => endpoint($, value),
-      setContext: value => contextLimit($, value, owner, state.endpoint, state.preferences.model),
-      refresh: () => refresh($, true),
+      setContext: value => contextLimit($, value, owner, state.endpoint, state.route.model),
     })
   })
 }
